@@ -1,0 +1,121 @@
+{
+ "record_url": "https://metros-baseball.vercel.app/games/{record_id}",
+ "video_url": "https://www.youtube.com/watch?v={video_id}",
+ "validated": [
+  {
+   "video_id": "bBqU-k0UDNA",
+   "date": "2026-08-15",
+   "opponent": "디데이즈",
+   "record_id": "ecd252c3-97dd-4220-9dd1-8f672043170b",
+   "note": "최초 개발 경기. 4회 초구실책/카운트 미입력, 영상이 마지막 타석 도중 종료"
+  },
+  {
+   "video_id": "NvvUUb3D0CM",
+   "date": "2026-08-01",
+   "opponent": "Pharma Vipers",
+   "record_id": "be6ca484-1708-49a7-a0a4-97c775d64c07",
+   "note": "가장 어려운 경기. 경기 전 32분 스코어보드 테스트, 1회 17타석(타자일순), 1:40~1:45 기록원이 공격표시를 잘못 켬, 화각 확대"
+  },
+  {
+   "video_id": "WcKZw0SeOcQ",
+   "date": "2026-10-24",
+   "opponent": "롯데면세점",
+   "record_id": "61212a5a-a7e7-441b-ae8f-9620b588c4d6",
+   "note": "5회 콜드. 1:42:35 구름 밝기변화 오탐 1건(공수교대 중, 무해)",
+   "mirror_video_id": "w0XO_P9AT1Q",
+   "mirror_note": "오디오 동기화 +155.78s, 29/29"
+  },
+  {
+   "video_id": "iSG1-j94XYY",
+   "date": "2026-07-11",
+   "opponent": "토야",
+   "record_id": "8d321617-e824-4712-8dac-be697ef70b01",
+   "note": "4회 콜드. 0:33:59 경기시계 조정(끊김 아님)",
+   "mirror_video_id": "vUsKDNCr7O4",
+   "mirror_note": "GSBSA 오디오 무음 -> 오디오 동기화 불가"
+  },
+  {
+   "video_id": "Z7hMOixdmKc",
+   "date": "2026-04-11",
+   "opponent": "디데이즈",
+   "record_id": "cb0183bd-1d3c-44ca-8b21-a802c7c09cff",
+   "note": "스코어보드 폭/위치 다름(+14px), METROS 윗줄",
+   "mirror_video_id": "y6BuDpGPdHU",
+   "mirror_note": "오디오 동기화 +285.27s, 27/27"
+  },
+  {
+   "video_id": "8_6J9T_MIAM",
+   "date": "2025-06-28",
+   "opponent": "노에라",
+   "record_id": "c877665d-4fec-4755-aaee-408c6620a1af",
+   "note": "다른 구장(흙 내야), 2025 오버레이, 화면정지 2곳(2s, 4s)",
+   "mirror_video_id": "6ZlN_nHgMb4",
+   "mirror_note": "오디오 동기화 +356.31s, 32/32"
+  }
+ ],
+ "untested_candidates": [
+  {
+   "video_id": "JYcWza3cRGE",
+   "alt_video_id": "c1L3Zy7CWjg",
+   "date": "2026-07-04",
+   "opponent": "롯데면세점",
+   "record_id": "2056f515-9227-4455-93e2-2a4228808324",
+   "mirror_video_id": "NVJo4AHOLuk",
+   "note": "c1L3Zy7CWjg는 제목만 같은 다른 경기(스코어보드 코요?/썬볼, 정렬 비용 16.3) -> JYcWza3cRGE가 진짜(메트로스 영상과 오디오 z 49.5)"
+  },
+  {
+   "video_id": "WlNL0UbE0k4",
+   "date": "2026-05-30",
+   "opponent": "Diamond Ace",
+   "record_id": "8cd709c7-a11a-429a-9648-0242d2d98f7a",
+   "mirror_video_id": "583D2TW4fGk"
+  },
+  {
+   "video_id": "3cXaYsg6srg",
+   "date": "2026-05-09",
+   "opponent": "노에라",
+   "record_id": "eeec4e5f-352a-4878-b4f0-20f2d4f19642",
+   "mirror_video_id": "xlULjsdOxho"
+  },
+  {
+   "video_id": "GUIiKg0kCFE",
+   "date": "2026-03-21",
+   "opponent": "토야",
+   "record_id": "dce15bbc-4fa9-4d79-ab9b-ee41bc8668ae",
+   "note": "기권 경기",
+   "mirror_video_id": "O-gNmqsDQJc"
+  },
+  {
+   "video_id": "sBh3EHDuXi8",
+   "date": "2026-03-07",
+   "opponent": "노에라",
+   "record_id": "43ee6cf9-9e81-44aa-a1fc-091e83bf8e63",
+   "note": "6이닝",
+   "mirror_video_id": "B4kHSlKsOdY"
+  },
+  {
+   "video_id": "aWYMsOH10j4",
+   "date": "2025-09-06",
+   "opponent": "토야",
+   "record_id": "0f401342-a741-4096-8a56-4947e3845d6b",
+   "note": "6이닝",
+   "mirror_video_id": "7gNsKR77Yrw"
+  },
+  {
+   "video_id": "QzrhjRvCNaE",
+   "date": "2025-07-05",
+   "opponent": "Diamond Ace",
+   "record_id": "0d0f97cd-4e6f-4e6c-98a4-e13a479aa68a",
+   "mirror_video_id": "Y2ocDq5eReI",
+   "alt_video_id": "DNfffg3ynkA",
+   "note": "DNfffg3ynkA는 제목만 같은 다른 경기(스코어보드 METROS vs 알바트로스, 비용/타석 0.58) -> QzrhjRvCNaE가 진짜(DIAMOND vs METROS, 메트로스 영상과 오디오 z 33)"
+  },
+  {
+   "video_id": "0pNkU6U_WPE",
+   "date": "2025-11-15",
+   "opponent": "25WARRIORS",
+   "record_id": "e96dc495-bd14-4c49-ae0c-aa367d7d8d42"
+  }
+ ],
+ "mirror_channel": "https://www.youtube.com/@%EC%88%98%ED%8C%94-w8x (메트로스 채널, 오버레이 없음, 최대 4K)"
+}

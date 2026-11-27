@@ -1,0 +1,26 @@
+out_*/
+*.mp4
+*.m4a
+*.part
+yolov8n.pt
+__pycache__/
+*.pyc
+sheet_*.jpg
+.venv/
+.DS_Store
+
+# 비밀값: 유튜브 OAuth·작업 토큰 (ADR-0052). 저장소에 올리지 않는다
+.env
+.env.*
+client_secret*.json
+token*.json
+*.oauth.json
+
+# 팀원 개인정보(이름·등번호·좌우타·타석 결과)가 든 실제 경기 데이터. 로컬에만 둔다
+data/sides_db.json
+data/pa_lists/
+tests/fixtures/*.record.html
+tests/fixtures/*.baseline.json
+docs/HISTORY.md
+docs/VALIDATION.md
+docs/batch_report.md
