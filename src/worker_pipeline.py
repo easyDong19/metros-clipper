@@ -1,4 +1,7 @@
-"""클립 작업기: clip-worker 작업 하나를 분석해 report를 보낸다 (metros ADR-0052, 계약 v1).
+"""클립 작업기: clip-worker 작업을 분석해 report를 보낸다 (metros ADR-0052, 계약 v1, 제안 ADR-0054).
+
+늘 켜 두는 프로그램이 아니다. owner가 사이트에서 클립 만들기를 누른 뒤 tools/worker.py를 실행하면
+남은 작업을 모두 처리하고 끝난다(run_all).
 
 C1 범위: analyze만 한다. 업로드·재생목록·내리기(C2)가 없으므로 claim에 youtube_ready=False를 보내
 서버가 analyze 작업만 주게 한다.
@@ -110,3 +113,18 @@ def tick(client, analyze=analyze_task):
         return f"report:{client.report(report)['status']}"
     except RejectedError as e:
         print(f'[작업] 서버 검사에 걸림: {e.reasons}', flush=True); return 'rejected'
+
+
+MAX_TASKS_PER_RUN = 20
+
+
+def run_all(client, analyze=analyze_task, max_tasks=MAX_TASKS_PER_RUN):
+    """단발 실행: 작업이 없을 때(idle)까지 차례로 처리하고 결과 목록을 돌려준다.
+    analyze 말고 다른 작업(C2 전)이 오면 같은 작업을 계속 받지 않게 멈춘다"""
+    results = []
+    while len(results) < max_tasks:
+        r = tick(client, analyze)
+        if r == 'idle': break
+        results.append(r)
+        if r.startswith('skip:'): break
+    return results

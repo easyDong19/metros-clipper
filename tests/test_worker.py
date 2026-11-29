@@ -190,6 +190,32 @@ class Worker(unittest.TestCase):
         self.assertEqual(wp.tick(Fake(), analyze=boom), 'fail')
         self.assertEqual(sent, [('job-1', 'analyze', 'channel_not_allowed')])
 
+    def test_run_all_until_idle(self):
+        """단발 실행: 남은 작업을 모두 처리하고 idle이면 끝낸다"""
+        queue = [TASK, TASK, None]
+
+        class Fake:
+            def claim(self, youtube_ready): return {'task': queue.pop(0)}
+            def report(self, body): return {'status': 'uploading'}
+
+        out = wp.run_all(Fake(), analyze=lambda t: {'op': 'report'})
+        self.assertEqual(out, ['report:uploading', 'report:uploading'])
+        self.assertEqual(queue, [])
+
+    def test_run_all_stops_at_limit(self):
+        class Fake:
+            def claim(self, youtube_ready): return {'task': TASK}
+            def report(self, body): return {'status': 'review'}
+
+        self.assertEqual(len(wp.run_all(Fake(), analyze=lambda t: {}, max_tasks=3)), 3)
+
+    def test_run_all_stops_on_skip(self):
+        """C1에서는 analyze 말고 다른 작업이 오면(그럴 일은 없지만) 같은 작업을 계속 받지 않게 멈춘다"""
+        class Fake:
+            def claim(self, youtube_ready): return {'task': {'kind': 'upload', 'job_id': 'j'}}
+
+        self.assertEqual(wp.run_all(Fake(), analyze=lambda t: {}), ['skip:upload'])
+
     def test_upload_and_takedown_wait_for_c2(self):
         class Fake:
             def claim(self, youtube_ready):

@@ -1,22 +1,20 @@
-"""클립 작업기: 켜져 있는 동안 5분마다 clip-worker에 작업을 묻고 처리한다 (metros ADR-0052).
+"""클립 작업기: 한 번 실행하면 clip-worker의 남은 작업을 모두 처리하고 끝난다 (metros ADR-0052, 제안 ADR-0054).
 
-python tools/worker.py            # 5분마다 (Ctrl+C로 끔)
-python tools/worker.py --once     # 한 번만 묻고 끝냄
+python tools/worker.py
 
+owner가 사이트 경기 관리에서 클립 만들기를 누른 뒤 실행한다. 늘 켜 두지 않는다(주기적으로 묻지 않는다).
 설정은 저장소 루트의 .env에서 읽는다(셸 기록에 남기지 않으려고 환경 변수 대신 파일):
   CLIP_WORKER_URL=https://<프로젝트>.supabase.co/functions/v1/clip-worker
   CLIP_WORKER_TOKEN=<작업 토큰>
 .env는 git에 올리지 않고(.gitignore) 권한을 600으로 둔다. 토큰은 출력하지 않는다.
 C1 범위: 분석·report만. 업로드·재생목록·내리기는 C2에서 더한다.
 """
-import argparse, os, stat, sys, time
+import argparse, os, stat, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'src'))
-from clip_worker_client import AuthError, ContractError, ServerError, WorkerClient, WorkerError  # noqa: E402
+from clip_worker_client import AuthError, ContractError, WorkerClient, WorkerError  # noqa: E402
 import worker_pipeline as wp  # noqa: E402
-
-POLL_SECONDS = 300
 
 
 def load_env(path):
@@ -34,9 +32,7 @@ def load_env(path):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--once', action='store_true', help='한 번만 묻고 끝냄')
-    ap.add_argument('--interval', type=int, default=POLL_SECONDS, help='묻는 간격(초, 기본 300)')
+    ap = argparse.ArgumentParser(description='클립 작업기: 남은 작업을 모두 처리하고 끝난다')
     ap.add_argument('--env', default=os.path.join(ROOT, '.env'))
     a = ap.parse_args()
     env = load_env(a.env)
@@ -46,24 +42,15 @@ def main():
     try:
         hello = client.hello(wp.WORKER_VERSION, youtube_ready=False)
         print(f"[작업기] 연결됨 · 오늘 올린 클립 {hello['uploads_today']}/{hello['daily_upload_limit']}", flush=True)
+        results = wp.run_all(client)
     except (AuthError, ContractError) as e:
         sys.exit(f'[작업기] {e}')
-    except ServerError as e:
-        print(f'[작업기] {e} · 다음 폴링 때 다시 해요', flush=True)
-
-    while True:
-        try:
-            result = wp.tick(client)
-            if result != 'idle': print(f'[작업기] {time.strftime("%H:%M")} {result}', flush=True)
-        except (AuthError, ContractError) as e:
-            sys.exit(f'[작업기] {e}')
-        except WorkerError as e:
-            print(f'[작업기] {e} · 다음 폴링 때 다시 해요', flush=True)
-        if a.once: return
-        try: time.sleep(a.interval)
-        except KeyboardInterrupt: return
+    except WorkerError as e:
+        sys.exit(f'[작업기] {e} · 잠시 뒤 다시 실행해 주세요')
+    if not results: print('[작업기] 할 일이 없어요', flush=True)
+    for r in results: print(f'[작업기] {r}', flush=True)
 
 
 if __name__ == '__main__':
     try: main()
-    except KeyboardInterrupt: pass
+    except KeyboardInterrupt: sys.exit('[작업기] 멈췄어요. 다시 실행하면 이어서 해요')

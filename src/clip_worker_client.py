@@ -33,7 +33,7 @@ class RejectedError(WorkerError):
 
 
 class ServerError(WorkerError):
-    """5xx·네트워크 오류: 다음 폴링 때 다시 한다"""
+    """5xx·네트워크 오류: 잠시 뒤 다시 실행하면 된다"""
 
 
 class WorkerClient:
