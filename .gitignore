@@ -17,6 +17,8 @@ client_secret*.json
 token*.json
 *.oauth.json
 secrets/
+# 작업기 로컬 장부(할당량, 올렸지만 알리지 못한 영상, 마지막 맞추기)
+state/
 
 # 팀원 개인정보(이름·등번호·좌우타·타석 결과)가 든 실제 경기 데이터. 로컬에만 둔다
 data/sides_db.json

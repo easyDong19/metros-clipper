@@ -3,8 +3,8 @@
 늘 켜 두는 프로그램이 아니다. owner가 사이트에서 클립 만들기를 누른 뒤 tools/worker.py를 실행하면
 남은 작업을 모두 처리하고 끝난다(run_all).
 
-C1 범위: analyze만 한다. 업로드·재생목록·내리기(C2)가 없으므로 claim에 youtube_ready=False를 보내
-서버가 analyze 작업만 주게 한다.
+유튜브 로그인이 되어 있으면(youtube 인자) claim에 youtube_ready=True를 보내 업로드·내리기 작업도 받는다.
+로그인이 없거나 만료됐으면 youtube_ready=False라 서버는 analyze 작업만 준다.
 
 - 허락받은 채널(협회 중계)의 영상만 받는다. 받기 전에 yt-dlp로 채널 ID를 확인한다.
 - 그 경기에 협회 영상이 둘 이상이면(제목이 틀린 다른 경기 영상이 붙은 경우) 모두 분석해 정렬 비용이 낮은 쪽을 보낸다.
@@ -81,6 +81,19 @@ def analyze_video(video_id, rec):
     return dict(res=res, cost=cost, freezes=hl['freezes'], team_row=tr)
 
 
+def cut_clip(task, item, channel_of=channel_of):
+    """업로드할 타석을 720p 원본에서 다시 인코딩하지 않고 자른다. (파일 경로, 길이 초)를 돌려준다"""
+    vid = item['source_video_id']
+    if item['source_channel'] != 'association' or channel_of(vid) != ASSOCIATION_CHANNEL_ID: raise ChannelNotAllowed(vid)
+    out = os.path.join(ROOT, f'out_{vid}'); os.makedirs(os.path.join(out, 'clips'), exist_ok=True)
+    _, src = m.download(f'https://www.youtube.com/watch?v={vid}', out, need_src=True)
+    path = os.path.join(out, 'clips', f"{task['job_id'][:8]}_pa{item['pa_no']:03d}.mp4")
+    if not os.path.exists(path):
+        subprocess.run([m.ffmpeg_exe(), '-y', '-loglevel', 'error', '-ss', str(item['start_s']), '-to', str(item['end_s']),
+                        '-i', src, '-c', 'copy', '-avoid_negative_ts', 'make_zero', path], check=True)
+    return path, max(1, min(3600, round(item['end_s'] - item['start_s'])))
+
+
 def analyze_task(task, analyze_video=analyze_video, channel_of=channel_of):
     rec = record_from_task(task)
     videos = [v['youtube_video_id'] for v in task['videos'] if v['channel'] == 'association']
@@ -95,10 +108,14 @@ def analyze_task(task, analyze_video=analyze_video, channel_of=channel_of):
     return report_from_pas(task['job_id'], vid, rec, r['res'], r['cost'], r['freezes'], r['team_row'])
 
 
-def tick(client, analyze=analyze_task):
-    """한 번 묻고 처리한다. 돌려주는 값: idle · report:<상태> · rejected · fail · skip:<종류>"""
-    task = client.claim(youtube_ready=False)['task']
+def tick(client, analyze=analyze_task, youtube=None):
+    """한 번 묻고 처리한다. 돌려주는 값: idle · report:<상태> · rejected · fail · upload:<n/m> · takedown:<n>
+    · stop:<이유>(이번 실행을 멈춤) · skip:<종류>"""
+    task = client.claim(youtube_ready=youtube is not None)['task']
     if task is None: return 'idle'
+    if task['kind'] in ('upload', 'takedown'):
+        if youtube is None: return f"skip:{task['kind']}"
+        return _youtube_task(youtube, task)
     if task['kind'] != 'analyze': return f"skip:{task['kind']}"
     job = task['job_id']
     try:
@@ -118,13 +135,24 @@ def tick(client, analyze=analyze_task):
 MAX_TASKS_PER_RUN = 20
 
 
-def run_all(client, analyze=analyze_task, max_tasks=MAX_TASKS_PER_RUN):
+def _youtube_task(youtube, task):
+    """업로드·내리기 중 오류는 작업을 실패로 바꾸지 않는다. 이번 실행을 멈추고, 임대가 끝난 뒤 다시 실행하면 잇는다"""
+    from quota import QuotaExceeded
+    try:
+        return youtube.upload(task) if task['kind'] == 'upload' else youtube.takedown(task)
+    except QuotaExceeded:
+        return 'stop:quota'
+    except Exception as e:
+        return f'stop:{task["kind"]} {type(e).__name__}'
+
+
+def run_all(client, analyze=analyze_task, max_tasks=MAX_TASKS_PER_RUN, youtube=None):
     """단발 실행: 작업이 없을 때(idle)까지 차례로 처리하고 결과 목록을 돌려준다.
-    analyze 말고 다른 작업(C2 전)이 오면 같은 작업을 계속 받지 않게 멈춘다"""
+    stop·skip이 나오면 같은 작업을 계속 받지 않게 멈춘다"""
     results = []
     while len(results) < max_tasks:
-        r = tick(client, analyze)
+        r = tick(client, analyze, youtube)
         if r == 'idle': break
         results.append(r)
-        if r.startswith('skip:'): break
+        if r.startswith(('skip:', 'stop:')): break
     return results

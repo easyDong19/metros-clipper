@@ -1,0 +1,118 @@
+"""clip-worker의 upload·takedown 작업 처리와 재생목록 맞추기 (사이트 ADR-0052·0054, 계약 v1).
+
+upload: 재생목록이 없으면 만들어 사이트에 알리고(playlist), 타석마다 자르기 → 일부공개 업로드 →
+        선수·시즌 재생목록에 서버가 준 위치로 넣기 → uploaded. 할당량이 다음 타석까지 안 되면
+        그 타석의 uploaded에 last_in_batch를 붙이고 멈춘다(다음 날 다시 실행하면 이어서 한다).
+        영상은 올라갔는데 재생목록·uploaded 전에 멈추면 state/uploads.json에 남겨 다음 실행에서 같은 영상으로 잇는다.
+takedown: 우리 재생목록에서 그 영상 항목을 지우고 영상을 지운 뒤 removed.
+sync: 사라진 영상은 gone으로 알리고, 재생목록 이름이 서버 이름과 다르면 고친다. 6시간에 한 번(올리거나 지웠으면 바로).
+"""
+import json, os, time
+
+SYNC_EVERY_SECONDS = 6 * 3600
+UNITS_PER_CLIP = 100    # 재생목록 두 곳에 넣기 50 × 2
+
+
+class UploadState:
+    """올렸지만 사이트에 아직 알리지 못한 영상: {"job:pa": {"vid": ..., "player": bool, "season": bool}}"""
+
+    def __init__(self, path): self.path = path
+
+    def _load(self):
+        try: return json.load(open(self.path, encoding='utf-8'))
+        except (OSError, ValueError): return {}
+
+    def get(self, job, pa): return self._load().get(f'{job}:{pa}')
+
+    def put(self, job, pa, entry):
+        d = self._load(); d[f'{job}:{pa}'] = entry; self._save(d)
+
+    def drop(self, job, pa):
+        d = self._load(); d.pop(f'{job}:{pa}', None); self._save(d)
+
+    def _save(self, d):
+        os.makedirs(os.path.dirname(self.path) or '.', exist_ok=True)
+        json.dump(d, open(self.path, 'w', encoding='utf-8'))
+
+
+class UploadRunner:
+    def __init__(self, client, yt, cut_clip, state, sync_state_path, clock=time.time):
+        self.client, self.yt, self.cut_clip, self.state = client, yt, cut_clip, state
+        self.sync_state_path, self.clock = sync_state_path, clock
+
+    # upload ------------------------------------------------------------------------------------
+    def _ensure_playlists(self, task):
+        pls = task['playlists']
+        season = pls['season']
+        if not season['playlist_id']:
+            season['playlist_id'] = self.yt.create_playlist(season['title'])
+            self.client.playlist(kind='season', season_year=season['season_year'], squad_code=season['squad_code'],
+                                 playlist_id=season['playlist_id'])
+        players = {}
+        for p in pls['players']:
+            if not p['playlist_id']:
+                p['playlist_id'] = self.yt.create_playlist(p['title'])
+                self.client.playlist(kind='player', player_id=p['player_id'], playlist_id=p['playlist_id'])
+            players[p['player_id']] = p['playlist_id']
+        return season['playlist_id'], players
+
+    def _room(self):
+        return self.yt.ledger.can(units=UNITS_PER_CLIP, uploads=1)
+
+    def upload(self, task):
+        if not self._room(): return 'stop:quota'
+        season_pid, player_pids = self._ensure_playlists(task)
+        job, items, r = task['job_id'], task['items'], None
+        for i, it in enumerate(items):
+            pa = it['pa_no']
+            entry = self.state.get(job, pa)
+            if entry is None:
+                if not self._room(): break
+                path, duration = self.cut_clip(task, it)
+                entry = {'vid': self.yt.upload_clip(path, it['title'], it['description']), 'duration': duration,
+                         'player': False, 'season': False}
+                self.state.put(job, pa, entry)
+            if not entry['player']:
+                self.yt.insert_item(player_pids[it['player_id']], entry['vid'], it['player_position'])
+                entry['player'] = True; self.state.put(job, pa, entry)
+            if not entry['season']:
+                self.yt.insert_item(season_pid, entry['vid'], it['season_position'])
+                entry['season'] = True; self.state.put(job, pa, entry)
+            last = i == len(items) - 1 or not self._room()
+            r = self.client.uploaded(job, pa, entry['vid'], entry['duration'], last_in_batch=last)
+            self.state.drop(job, pa)
+            if last: break
+        return f"upload:{r['uploaded']}/{r['planned']}" if r else 'stop:quota'
+
+    # takedown ----------------------------------------------------------------------------------
+    def takedown(self, task):
+        clips = task['clips']
+        targets = {c['youtube_video_id'] for c in clips}
+        pls = self.client.sync()['playlists']
+        for pid in [p['playlist_id'] for p in pls['players'] + pls['seasons']]:
+            for item_id, vid in self.yt.list_items(pid):
+                if vid in targets: self.yt.delete_item(item_id)
+        for c in clips: self.yt.delete_video(c['youtube_video_id'])
+        self.client.removed([c['clip_id'] for c in clips])
+        return f'takedown:{len(clips)}'
+
+    # sync --------------------------------------------------------------------------------------
+    def _last_sync(self):
+        try: return json.load(open(self.sync_state_path, encoding='utf-8'))['at']
+        except (OSError, ValueError, KeyError): return 0
+
+    def sync(self, force=False):
+        if not force and self.clock() - self._last_sync() < SYNC_EVERY_SECONDS: return 'sync:skip'
+        s = self.client.sync()
+        ids = [c['youtube_video_id'] for c in s['clips']]
+        gone = sorted(set(ids) - self.yt.existing_videos(ids)) if ids else []
+        if gone: self.client.gone(gone)
+        want = {p['playlist_id']: p['title'] for p in s['playlists']['players'] + s['playlists']['seasons']}
+        have = self.yt.playlist_titles(list(want)) if want else {}
+        renamed = 0
+        for pid, title in want.items():
+            if pid in have and have[pid] != title:
+                self.yt.rename_playlist(pid, title); renamed += 1
+        os.makedirs(os.path.dirname(self.sync_state_path) or '.', exist_ok=True)
+        json.dump({'at': self.clock()}, open(self.sync_state_path, 'w', encoding='utf-8'))
+        return f'sync:gone {len(gone)}, rename {renamed}'
