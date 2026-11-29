@@ -1,25 +1,28 @@
-"""클립 작업기: 한 번 실행하면 clip-worker의 남은 작업을 모두 처리하고 끝난다 (metros ADR-0052, 제안 ADR-0054).
+"""클립 작업기: 한 번 실행하면 clip-worker의 남은 작업을 모두 처리하고 끝난다 (사이트 ADR-0052·0054).
 
-python tools/worker.py
+python tools/worker.py           # 분석 → 업로드·재생목록 → 내리기 → 재생목록 맞추기
+python tools/worker.py --login   # 유튜브 팀 채널 로그인(처음, 그리고 7일마다 만료되면)
 
 owner가 사이트 경기 관리에서 클립 만들기를 누른 뒤 실행한다. 늘 켜 두지 않는다(주기적으로 묻지 않는다).
-설정은 저장소 루트의 .env에서 읽는다(셸 기록에 남기지 않으려고 환경 변수 대신 파일):
+설정은 저장소 루트의 .env에서 읽는다(셸 기록에 남기지 않으려고 환경 변수 대신 파일, 권한 600):
   CLIP_WORKER_URL=https://<프로젝트>.supabase.co/functions/v1/clip-worker
   CLIP_WORKER_TOKEN=<작업 토큰>
-.env는 git에 올리지 않고(.gitignore) 권한을 600으로 둔다. 토큰은 출력하지 않는다.
-C1 범위: 분석·report만. 업로드·재생목록·내리기는 C2에서 더한다.
+  YOUTUBE_REFRESH_TOKEN=<--login이 써 넣는다>
+OAuth 클라이언트 파일은 secrets/client_secret.json(YOUTUBE_CLIENT_SECRET로 바꿀 수 있다). 토큰은 출력하지 않는다.
 """
-import argparse, os, stat, sys
+import argparse, os, stat, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'src'))
 from clip_worker_client import AuthError, ContractError, WorkerClient, WorkerError  # noqa: E402
 import worker_pipeline as wp  # noqa: E402
 
+LOGIN_HINT = '유튜브 로그인이 필요해요: python tools/worker.py --login'
+
 
 def load_env(path):
     """KEY=VALUE 줄만 읽는다. 다른 사람이 읽을 수 있는 권한이면 경고한다"""
-    if not os.path.exists(path): sys.exit(f'{os.path.basename(path)}이 없어요. .env.example을 보고 만들어 주세요.')
+    if not os.path.exists(path): return {}
     if os.stat(path).st_mode & (stat.S_IRWXG | stat.S_IRWXO):
         print('[경고] .env를 다른 사용자가 읽을 수 있어요: chmod 600 .env', flush=True)
     env = {}
@@ -31,24 +34,60 @@ def load_env(path):
     return env
 
 
+def notify(message):
+    """맥 알림(실패해도 무시)"""
+    subprocess.run(['osascript', '-e', f'display notification "{message}" with title "Metros 클립 작업기"'],
+                   capture_output=True, check=False)
+
+
+def youtube_runner(env, client, client_secret):
+    """유튜브 로그인이 살아 있으면 업로드 실행기, 없거나 만료됐으면 None"""
+    from youtube_client import YouTube, build_service, credentials
+    from quota import QuotaLedger
+    from upload_pipeline import UploadRunner, UploadState
+    creds = credentials(env.get('YOUTUBE_REFRESH_TOKEN'), client_secret)
+    if creds is None: return None
+    state = os.path.join(ROOT, 'state')
+    yt = YouTube(build_service(creds), QuotaLedger(os.path.join(state, 'quota.json')))
+    return UploadRunner(client, yt, wp.cut_clip, UploadState(os.path.join(state, 'uploads.json')),
+                        sync_state_path=os.path.join(state, 'sync.json'))
+
+
 def main():
     ap = argparse.ArgumentParser(description='클립 작업기: 남은 작업을 모두 처리하고 끝난다')
     ap.add_argument('--env', default=os.path.join(ROOT, '.env'))
+    ap.add_argument('--login', action='store_true', help='유튜브 팀 채널 계정으로 로그인(브라우저 동의)')
     a = ap.parse_args()
     env = load_env(a.env)
+    client_secret = env.get('YOUTUBE_CLIENT_SECRET') or os.path.join(ROOT, 'secrets', 'client_secret.json')
+
+    if a.login:
+        from youtube_client import login
+        if not os.path.exists(client_secret): sys.exit('secrets/client_secret.json이 없어요.')
+        login(client_secret, a.env)
+        return print('[작업기] 유튜브 로그인을 저장했어요. 7일 뒤 만료되면 다시 로그인해 주세요.')
+
     if not env.get('CLIP_WORKER_URL') or not env.get('CLIP_WORKER_TOKEN'):
-        sys.exit('.env에 CLIP_WORKER_URL과 CLIP_WORKER_TOKEN을 넣어 주세요.')
+        sys.exit('.env에 CLIP_WORKER_URL과 CLIP_WORKER_TOKEN을 넣어 주세요. (.env.example 참고)')
     client = WorkerClient(env['CLIP_WORKER_URL'], env['CLIP_WORKER_TOKEN'])
+    runner = youtube_runner(env, client, client_secret)
+    if runner is None:
+        print(f'[작업기] {LOGIN_HINT} · 지금은 분석만 해요', flush=True); notify(LOGIN_HINT)
     try:
-        hello = client.hello(wp.WORKER_VERSION, youtube_ready=False)
+        hello = client.hello(wp.WORKER_VERSION, youtube_ready=runner is not None)
         print(f"[작업기] 연결됨 · 오늘 올린 클립 {hello['uploads_today']}/{hello['daily_upload_limit']}", flush=True)
-        results = wp.run_all(client)
+        results = wp.run_all(client, youtube=runner)
+        if runner is not None:
+            changed = any(r.startswith(('upload:', 'takedown:')) for r in results)
+            try: results.append(runner.sync(force=changed))
+            except Exception as e: results.append(f'stop:sync {type(e).__name__}')  # 맞추기는 다음 실행 때 다시 한다
     except (AuthError, ContractError) as e:
         sys.exit(f'[작업기] {e}')
     except WorkerError as e:
         sys.exit(f'[작업기] {e} · 잠시 뒤 다시 실행해 주세요')
-    if not results: print('[작업기] 할 일이 없어요', flush=True)
-    for r in results: print(f'[작업기] {r}', flush=True)
+    shown = [r for r in results if r != 'sync:skip']
+    if not shown: print('[작업기] 할 일이 없어요', flush=True)
+    for r in shown: print(f'[작업기] {r}', flush=True)
 
 
 if __name__ == '__main__':

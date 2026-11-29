@@ -4,3 +4,5 @@ opencv-python-headless
 numpy
 ultralytics      # YOLOv8n (yolov8n.pt는 첫 실행 때 자동 다운로드)
 imageio-ffmpeg   # ffmpeg 바이너리 (시스템 ffmpeg 있으면 불필요)
+google-api-python-client   # 유튜브 업로드·재생목록 (사이트 ADR-0052)
+google-auth-oauthlib       # 팀 채널 OAuth 로그인 (python tools/worker.py --login)
