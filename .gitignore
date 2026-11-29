@@ -12,9 +12,11 @@ sheet_*.jpg
 # 비밀값: 유튜브 OAuth·작업 토큰 (ADR-0052). 저장소에 올리지 않는다
 .env
 .env.*
+!.env.example
 client_secret*.json
 token*.json
 *.oauth.json
+secrets/
 
 # 팀원 개인정보(이름·등번호·좌우타·타석 결과)가 든 실제 경기 데이터. 로컬에만 둔다
 data/sides_db.json

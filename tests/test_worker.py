@@ -1,0 +1,202 @@
+"""클립 작업기(clip-worker 계약 v1) 단위 테스트 — 영상·네트워크 없이.
+
+cd tests && python test_worker.py
+계약: metros 저장소 docs/superpowers/plans/2026-11-30-at-bat-clips.md, ADR-0052.
+"""
+import http.server, json, os, sys, threading, unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, 'src'))
+
+import metros_clipper as m  # noqa: E402
+from clip_worker_client import AuthError, ConflictError, ContractError, RejectedError, ServerError, WorkerClient  # noqa: E402
+from record_from_task import record_from_task  # noqa: E402
+from report_from_pas import report_from_pas, video_issue  # noqa: E402
+import worker_pipeline as wp  # noqa: E402
+
+P1, P2, P3 = ('00000000-0000-0000-0000-00000000000%d' % i for i in (1, 2, 3))
+TASK = {
+    'kind': 'analyze', 'job_id': 'job-1', 'lease_until': '2026-11-30T02:00:00Z',
+    'game': {'id': 'g1', 'date': '2026-07-04', 'season_year': 2026, 'squad_code': 'A', 'team_name': 'Metros',
+             'opponent': '롯데면세점', 'our_side': 'away', 'page_url': 'https://site.test/games/g1'},
+    'videos': [{'media_id': 'm1', 'youtube_video_id': 'AssocVid001', 'channel': 'association'},
+               {'media_id': 'm2', 'youtube_video_id': 'TeamVideo01', 'channel': 'team'}],
+    'record': {
+        'batters': [{'player_id': P1, 'name': '하나', 'number': '7', 'batting_order': 1, 'batting_seq': 0},
+                    {'player_id': P2, 'name': '둘', 'number': None, 'batting_order': 2, 'batting_seq': 0},
+                    {'player_id': P3, 'name': '셋', 'number': '33', 'batting_order': 3, 'batting_seq': 0}],
+        'plate_appearances': [
+            {'pa_no': 1, 'player_id': P1, 'inning': 1, 'inning_seq': 0, 'result': '좌중2', 'is_hit': True},
+            {'pa_no': 2, 'player_id': P2, 'inning': 1, 'inning_seq': 0, 'result': '삼진', 'is_hit': False},
+            {'pa_no': 3, 'player_id': P3, 'inning': 2, 'inning_seq': 0, 'result': '三실', 'is_hit': False}]},
+}
+
+
+class RecordFromTask(unittest.TestCase):
+    def test_same_keys_as_parse_record_and_server_order(self):
+        rec = record_from_task(TASK)
+        self.assertEqual([r['pa_no'] for r in rec], [1, 2, 3])
+        self.assertEqual(rec[0], dict(slot=1, name='하나', num='7', inning=1, result='좌중2', kind='reach',
+                                      player_id=P1, inning_seq=0, pa_no=1))
+        self.assertEqual(rec[1]['num'], '')            # parse_record와 같이 등번호 없으면 빈 문자열
+        self.assertEqual(rec[1]['kind'], m.classify('삼진'))
+        self.assertEqual(rec[2]['kind'], 'reach')     # 실책은 reach (classify 규칙)
+
+    def test_unknown_batter_is_an_error(self):
+        bad = json.loads(json.dumps(TASK)); bad['record']['batters'].pop()
+        with self.assertRaises(ValueError):
+            record_from_task(bad)
+
+
+def aligned(rec, over=None):
+    """align() 출력 모양: 기록 타석마다 한 줄, 같은 순서"""
+    out = []
+    for r in rec:
+        p = dict(batter=r['name'], num=r['num'], slot=r['slot'], rec_inning=r['inning'], rec_result=r['result'],
+                 kind=r['kind'], start=100.0 * r['pa_no'], end=100.0 * r['pa_no'] + 60, align='1:1')
+        p.update((over or {}).get(r['pa_no'], {}))
+        out.append(p)
+    return out
+
+
+class Report(unittest.TestCase):
+    def test_report_shape(self):
+        rec = record_from_task(TASK)
+        rep = report_from_pas('job-1', 'AssocVid001', rec, aligned(rec, {2: dict(start=None, end=None, align='영상에서 못 찾음')}),
+                              cost=0.84, freezes=[], team_row='top')
+        self.assertEqual(rep['op'], 'report')
+        self.assertEqual(rep['contract'], 1)
+        self.assertEqual(rep['align_cost_total'], 0.84)
+        self.assertEqual(rep['clips'][0], dict(pa_no=1, player_id=P1, inning=1, inning_seq=0, start_s=100.0, end_s=160.0,
+                                               align='1:1', video_issue=None))
+        self.assertEqual(rep['clips'][1]['video_issue'], 'missing')
+        self.assertIsNone(rep['clips'][1]['start_s'])
+
+    def test_video_issue_codes(self):
+        self.assertEqual(video_issue(dict(start=None, end=None), []), 'missing')
+        self.assertEqual(video_issue(dict(start=10, end=70, after_cut=True), []), 'cut_before')
+        self.assertEqual(video_issue(dict(start=10, end=70, before_cut=True), []), 'cut_after')
+        self.assertEqual(video_issue(dict(start=10, end=70), [(20, 22)]), 'freeze')        # 정지 2초
+        self.assertIsNone(video_issue(dict(start=10, end=70), [(69.5, 80)]))              # 겹침 0.5초는 문제 아님
+        self.assertIsNone(video_issue(dict(start=10, end=70), []))
+
+    def test_align_output_must_follow_record(self):
+        rec = record_from_task(TASK)
+        out = aligned(rec); out[0], out[1] = out[1], out[0]
+        with self.assertRaises(ValueError):
+            report_from_pas('job-1', 'AssocVid001', rec, out, cost=1.0, freezes=[], team_row='top')
+
+
+class Pipeline(unittest.TestCase):
+    def test_lowest_cost_association_video(self):
+        two = json.loads(json.dumps(TASK))
+        two['videos'].insert(0, {'media_id': 'm0', 'youtube_video_id': 'WrongGame01', 'channel': 'association'})
+        costs = {'WrongGame01': 9.0, 'AssocVid001': 0.6}
+        seen = []
+
+        def fake_analyze(video_id, rec):
+            seen.append(video_id)
+            return dict(res=aligned(rec), cost=costs[video_id], freezes=[], team_row='top')
+
+        rep = wp.analyze_task(two, analyze_video=fake_analyze, channel_of=lambda v: wp.ASSOCIATION_CHANNEL_ID)
+        self.assertEqual(seen, ['WrongGame01', 'AssocVid001'])     # 팀원 채널 영상은 분석하지 않는다(미러는 1차 범위 밖)
+        self.assertEqual(rep['source_video_id'], 'AssocVid001')
+        self.assertEqual(rep['align_cost_total'], 0.6)
+
+    def test_channel_not_allowed(self):
+        with self.assertRaises(wp.ChannelNotAllowed):
+            wp.analyze_task(TASK, analyze_video=lambda v, r: None, channel_of=lambda v: 'UCsomebodyelse0000000000')
+
+    def test_no_association_video(self):
+        none = json.loads(json.dumps(TASK)); none['videos'] = none['videos'][1:]
+        with self.assertRaises(wp.NoAssociationVideo):
+            wp.analyze_task(none, analyze_video=lambda v, r: None, channel_of=lambda v: wp.ASSOCIATION_CHANNEL_ID)
+
+
+class FakeServer(http.server.BaseHTTPRequestHandler):
+    status, body, seen = 200, {}, []
+
+    def do_POST(self):
+        n = int(self.headers['content-length'])
+        FakeServer.seen.append(({k.lower(): v for k, v in self.headers.items()}, json.loads(self.rfile.read(n))))
+        data = json.dumps(FakeServer.body).encode()
+        self.send_response(FakeServer.status); self.send_header('content-type', 'application/json'); self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *a): pass
+
+
+class Client(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.httpd = http.server.HTTPServer(('127.0.0.1', 0), FakeServer)
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+        cls.client = WorkerClient(f'http://127.0.0.1:{cls.httpd.server_port}/clip-worker', 'secret-token')
+
+    @classmethod
+    def tearDownClass(cls): cls.httpd.shutdown()
+
+    def answer(self, status, body):
+        FakeServer.status, FakeServer.body, FakeServer.seen = status, body, []
+
+    def test_headers_and_contract(self):
+        self.answer(200, {'task': None, 'server_time': 'x'})
+        self.assertIsNone(self.client.claim(youtube_ready=False)['task'])
+        headers, body = FakeServer.seen[0]
+        self.assertEqual(headers.get('x-clip-token'), 'secret-token')
+        self.assertEqual(body, {'contract': 1, 'op': 'claim', 'youtube_ready': False})
+
+    def test_errors(self):
+        for status, body, exc in [(401, {'error': 'unauthorized'}, AuthError), (426, {'error': 'contract', 'expected': 2}, ContractError),
+                                  (409, {'error': 'conflict', 'detail': 'x'}, ConflictError), (500, {}, ServerError)]:
+            self.answer(status, body)
+            with self.assertRaises(exc):
+                self.client.hello('0.1.0', youtube_ready=False)
+        self.answer(422, {'error': 'rejected', 'reasons': ['video_not_in_game']})
+        with self.assertRaises(RejectedError) as e:
+            self.client.report({'op': 'report', 'contract': 1, 'job_id': 'j'})
+        self.assertEqual(e.exception.reasons, ['video_not_in_game'])
+
+    def test_token_not_in_error_text(self):
+        self.answer(401, {'error': 'unauthorized'})
+        with self.assertRaises(AuthError) as e:
+            self.client.hello('0.1.0', youtube_ready=False)
+        self.assertNotIn('secret-token', str(e.exception))
+        self.assertNotIn('secret-token', repr(self.client))
+
+
+class Worker(unittest.TestCase):
+    def test_one_tick_reports_analysis(self):
+        sent = []
+
+        class Fake:
+            def claim(self, youtube_ready): return {'task': TASK}
+            def report(self, body): sent.append(('report', body)); return {'status': 'uploading'}
+            def fail(self, job_id, stage, message): sent.append(('fail', job_id, stage, message)); return {}
+
+        rep = {'op': 'report', 'contract': 1, 'job_id': 'job-1'}
+        out = wp.tick(Fake(), analyze=lambda task: rep)
+        self.assertEqual(out, 'report:uploading')
+        self.assertEqual(sent, [('report', rep)])
+
+    def test_analysis_error_is_reported_as_fail(self):
+        sent = []
+
+        class Fake:
+            def claim(self, youtube_ready): return {'task': TASK}
+            def fail(self, job_id, stage, message): sent.append((job_id, stage, message)); return {}
+
+        def boom(task): raise wp.ChannelNotAllowed('UCx')
+        self.assertEqual(wp.tick(Fake(), analyze=boom), 'fail')
+        self.assertEqual(sent, [('job-1', 'analyze', 'channel_not_allowed')])
+
+    def test_upload_and_takedown_wait_for_c2(self):
+        class Fake:
+            def claim(self, youtube_ready):
+                assert youtube_ready is False          # C1에는 업로드가 없어 analyze만 받는다
+                return {'task': None}
+        self.assertEqual(wp.tick(Fake(), analyze=lambda t: None), 'idle')
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=1)
