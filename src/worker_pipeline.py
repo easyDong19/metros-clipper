@@ -156,3 +156,39 @@ def run_all(client, analyze=analyze_task, max_tasks=MAX_TASKS_PER_RUN, youtube=N
         results.append(r)
         if r.startswith(('skip:', 'stop:')): break
     return results
+
+
+# 한 명령으로 작업 만들기 (사이트 ADR-0055) -----------------------------------------------------
+ACTIVE_JOB = ('queued', 'analyzing', 'uploading', 'review')
+CONSENT = '팀 채널에 일부공개로 올라가요'
+
+
+def describe(g):
+    return f"{g['date']} {g['squad_code']}조 vs {g['opponent']}"
+
+
+def request_game(client, game_date, squad=None, assume_yes=False, ask=input, say=print):
+    """그날 우리 경기를 찾아 owner 동의를 받은 뒤에만 작업을 만든다.
+    돌려주는 값: requested · declined · choose · no_game · no_video · has_clips · in_progress"""
+    games = client.games(game_date)['games']
+    if squad: games = [g for g in games if g['squad_code'] == squad]
+    if not games:
+        say(f'[작업기] {game_date}에 우리 조 리그 경기가 없어요' + (f' ({squad}조)' if squad else '')); return 'no_game'
+    if len(games) > 1:
+        say(f'[작업기] {game_date}에 우리 경기가 둘이에요. --squad A 또는 --squad B로 골라 주세요:')
+        for g in games: say(f'  {g["squad_code"]}조 vs {g["opponent"]}')
+        return 'choose'
+    g = games[0]
+    if g['job_status'] in ACTIVE_JOB:
+        say(f'[작업기] {describe(g)}: 이미 진행 중인 작업이 있어요. 이어서 처리해요'); return 'in_progress'
+    if g['clip_count'] > 0:
+        say(f'[작업기] {describe(g)}: 이미 클립이 {g["clip_count"]}개 있어요. 다시 만들려면 사이트에서 다시 만들기를 써 주세요')
+        return 'has_clips'
+    if not g['has_association_video']:
+        say(f'[작업기] {describe(g)}: 협회 중계 영상이 붙지 않아 클립을 만들 수 없어요'); return 'no_video'
+    if not assume_yes:
+        answer = ask(f'{describe(g)} 클립을 만들어요. {CONSENT}. 계속할까요? [y/N] ')
+        if answer != 'y':
+            say('[작업기] 취소했어요. 아무것도 올리지 않았어요'); return 'declined'
+    r = client.request(g['game_id'])
+    say(f'[작업기] {describe(g)} 작업을 만들었어요'); return 'requested' if r.get('job_id') else 'declined'

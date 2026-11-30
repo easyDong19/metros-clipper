@@ -92,5 +92,13 @@ class WorkerClient:
     def gone(self, youtube_video_ids):
         return self._call('gone', youtube_video_ids=list(youtube_video_ids))
 
+    def games(self, game_date):
+        """그날 우리 조 리그 경기 (사이트 ADR-0055)"""
+        return self._call('games', game_date=game_date)
+
+    def request(self, game_id):
+        """owner가 동의한 경기의 작업 만들기. 사이트 버튼과 같은 검사를 거친다 (ADR-0055)"""
+        return self._call('request', game_id=game_id)
+
     def fail(self, job_id, stage, message):
         return self._call('fail', job_id=job_id, stage=stage, message=message[:500])

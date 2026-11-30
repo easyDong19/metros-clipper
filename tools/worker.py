@@ -1,16 +1,19 @@
 """클립 작업기: 한 번 실행하면 clip-worker의 남은 작업을 모두 처리하고 끝난다 (사이트 ADR-0052·0054).
 
-python tools/worker.py           # 분석 → 업로드·재생목록 → 내리기 → 재생목록 맞추기
-python tools/worker.py --login   # 유튜브 팀 채널 로그인(처음, 그리고 7일마다 만료되면)
+python tools/worker.py                       # 남은 작업: 분석 → 업로드·재생목록 → 내리기 → 재생목록 맞추기
+python tools/worker.py --game 2026-07-04     # 그 경기 작업을 만들고(동의를 묻는다) 이어서 처리 (사이트 ADR-0055)
+python tools/worker.py --login               # 유튜브 팀 채널 로그인(처음, 그리고 7일마다 만료되면)
 
-owner가 사이트 경기 관리에서 클립 만들기를 누른 뒤 실행한다. 늘 켜 두지 않는다(주기적으로 묻지 않는다).
+owner가 사이트 경기 관리에서 클립 만들기를 누른 뒤 실행하거나, --game으로 작업을 직접 만든다.
+--game은 경기와 공개 범위를 보여 주고 y를 입력해야 작업을 만든다(--yes면 그 입력으로 본다).
+늘 켜 두지 않는다(주기적으로 묻지 않는다).
 설정은 저장소 루트의 .env에서 읽는다(셸 기록에 남기지 않으려고 환경 변수 대신 파일, 권한 600):
   CLIP_WORKER_URL=https://<프로젝트>.supabase.co/functions/v1/clip-worker
   CLIP_WORKER_TOKEN=<작업 토큰>
   YOUTUBE_REFRESH_TOKEN=<--login이 써 넣는다>
 OAuth 클라이언트 파일은 secrets/client_secret.json(YOUTUBE_CLIENT_SECRET로 바꿀 수 있다). 토큰은 출력하지 않는다.
 """
-import argparse, os, stat, subprocess, sys
+import argparse, os, re, stat, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'src'))
@@ -57,10 +60,14 @@ def main():
     ap = argparse.ArgumentParser(description='클립 작업기: 남은 작업을 모두 처리하고 끝난다')
     ap.add_argument('--env', default=os.path.join(ROOT, '.env'))
     ap.add_argument('--login', action='store_true', help='유튜브 팀 채널 계정으로 로그인(브라우저 동의)')
+    ap.add_argument('--game', metavar='YYYY-MM-DD', help='그날 우리 조 리그 경기의 클립 작업을 만들고 이어서 처리')
+    ap.add_argument('--squad', choices=['A', 'B'], help='그날 우리 경기가 둘일 때 조 고르기')
+    ap.add_argument('--yes', action='store_true', help='--game의 업로드 동의 질문에 y로 답한 것으로 본다')
     a = ap.parse_args()
     env = load_env(a.env)
     client_secret = env.get('YOUTUBE_CLIENT_SECRET') or os.path.join(ROOT, 'secrets', 'client_secret.json')
 
+    if a.game and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', a.game): sys.exit('--game은 2026-07-04처럼 써 주세요.')
     if a.login:
         from youtube_client import login
         if not os.path.exists(client_secret): sys.exit('secrets/client_secret.json이 없어요.')
@@ -76,6 +83,9 @@ def main():
     try:
         hello = client.hello(wp.WORKER_VERSION, youtube_ready=runner is not None)
         print(f"[작업기] 연결됨 · 오늘 올린 클립 {hello['uploads_today']}/{hello['daily_upload_limit']}", flush=True)
+        if a.game:
+            made = wp.request_game(client, a.game, squad=a.squad, assume_yes=a.yes)
+            if made not in ('requested', 'in_progress'): return
         results = wp.run_all(client, youtube=runner)
         if runner is not None:
             changed = any(r.startswith(('upload:', 'takedown:')) for r in results)

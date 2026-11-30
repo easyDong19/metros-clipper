@@ -224,5 +224,67 @@ class Worker(unittest.TestCase):
         self.assertEqual(wp.tick(Fake(), analyze=lambda t: None), 'idle')
 
 
+G_A = {'game_id': 'game-a', 'date': '2026-07-04', 'squad_code': 'A', 'opponent': '롯데면세점', 'status': 'final',
+       'has_association_video': True, 'clip_count': 0, 'job_status': None}
+G_B = dict(G_A, game_id='game-b', squad_code='B', opponent='양화진')
+
+
+class FakeRequestSite:
+    def __init__(self, games):
+        self._games, self.requested = games, []
+
+    def games(self, date): return {'games': self._games}
+
+    def request(self, game_id):
+        self.requested.append(game_id)
+        return {'job_id': 'job-9', 'game': next(g for g in self._games if g['game_id'] == game_id)}
+
+
+class RequestGame(unittest.TestCase):
+    """작업기 한 명령 (사이트 ADR-0055): 경기를 찾고 owner 동의를 받은 뒤에만 작업을 만든다"""
+
+    def run_req(self, games, answer='y', **kw):
+        site, asked = FakeRequestSite(games), []
+        out = wp.request_game(site, '2026-07-04', ask=lambda q: asked.append(q) or answer, **kw)
+        return out, site, asked
+
+    def test_consent_yes_requests_job(self):
+        out, site, asked = self.run_req([G_A])
+        self.assertEqual(out, 'requested')
+        self.assertEqual(site.requested, ['game-a'])
+        self.assertIn('일부공개', asked[0])
+        self.assertIn('롯데면세점', asked[0])
+
+    def test_no_consent_no_request(self):
+        for answer in ('', 'n', 'yes', 'Y '):
+            out, site, _ = self.run_req([G_A], answer=answer)
+            self.assertEqual((out, site.requested), ('declined', []), answer)
+
+    def test_yes_flag_skips_prompt(self):
+        out, site, asked = self.run_req([G_A], assume_yes=True)
+        self.assertEqual((out, site.requested, asked), ('requested', ['game-a'], []))
+
+    def test_two_games_need_squad(self):
+        out, site, asked = self.run_req([G_A, G_B])
+        self.assertEqual((out, site.requested, asked), ('choose', [], []))
+        out, site, _ = self.run_req([G_A, G_B], squad='B')
+        self.assertEqual((out, site.requested), ('requested', ['game-b']))
+
+    def test_no_game_or_wrong_squad(self):
+        self.assertEqual(self.run_req([])[0], 'no_game')
+        self.assertEqual(self.run_req([G_A], squad='B')[0], 'no_game')
+
+    def test_existing_clips_or_no_video_do_not_request(self):
+        out, site, _ = self.run_req([dict(G_A, clip_count=28)])
+        self.assertEqual((out, site.requested), ('has_clips', []))
+        out, site, _ = self.run_req([dict(G_A, has_association_video=False)])
+        self.assertEqual((out, site.requested), ('no_video', []))
+
+    def test_active_job_continues_without_new_request(self):
+        for st in ('queued', 'analyzing', 'uploading', 'review'):
+            out, site, asked = self.run_req([dict(G_A, job_status=st)])
+            self.assertEqual((out, site.requested, asked), ('in_progress', [], []), st)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=1)
