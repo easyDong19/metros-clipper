@@ -3,21 +3,23 @@
 python tools/worker.py                       # 남은 작업: 분석 → 업로드·재생목록 → 내리기 → 재생목록 맞추기
 python tools/worker.py --game 2026-07-04     # 그 경기 작업을 만들고(동의를 묻는다) 이어서 처리 (사이트 ADR-0055)
 python tools/worker.py --login               # 유튜브 팀 채널 로그인(처음, 그리고 7일마다 만료되면)
+python tools/worker.py --watch               # launchd가 6시간마다 실행: 클립 없는 끝난 경기를 맥 창으로 묻고 처리 (사이트 ADR-0057)
 
 owner가 사이트 경기 관리에서 클립 만들기를 누른 뒤 실행하거나, --game으로 작업을 직접 만든다.
 --game은 경기와 공개 범위를 보여 주고 y를 입력해야 작업을 만든다(--yes면 그 입력으로 본다).
-늘 켜 두지 않는다(주기적으로 묻지 않는다).
+--watch는 tools/watch_install.sh로 launchd에 등록한다. 창에서 올리기를 누른 경기만 작업을 만든다.
 설정은 저장소 루트의 .env에서 읽는다(셸 기록에 남기지 않으려고 환경 변수 대신 파일, 권한 600):
   CLIP_WORKER_URL=https://<프로젝트>.supabase.co/functions/v1/clip-worker
   CLIP_WORKER_TOKEN=<작업 토큰>
   YOUTUBE_REFRESH_TOKEN=<--login이 써 넣는다>
 OAuth 클라이언트 파일은 secrets/client_secret.json(YOUTUBE_CLIENT_SECRET로 바꿀 수 있다). 토큰은 출력하지 않는다.
 """
-import argparse, os, re, stat, subprocess, sys
+import argparse, datetime as dt, fcntl, os, re, stat, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'src'))
 from clip_worker_client import AuthError, ContractError, WorkerClient, WorkerError  # noqa: E402
+import watch  # noqa: E402
 import worker_pipeline as wp  # noqa: E402
 
 LOGIN_HINT = '유튜브 로그인이 필요해요: python tools/worker.py --login'
@@ -37,10 +39,28 @@ def load_env(path):
     return env
 
 
-def notify(message):
-    """맥 알림(실패해도 무시)"""
-    subprocess.run(['osascript', '-e', f'display notification "{message}" with title "Metros 클립 작업기"'],
-                   capture_output=True, check=False)
+notify = watch.notify
+
+
+def take_lock(path):
+    """작업기는 한 번에 하나만 돈다. 다른 작업기가 돌고 있으면 None"""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    f = open(path, 'w')
+    try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close(); return None
+    return f
+
+
+def watch_summary(results):
+    """확인 모드가 끝날 때 띄울 알림 문구(없으면 None)"""
+    ups = [r.split(':', 1)[1] for r in results if r.startswith('upload:')]
+    fails = sum(r in ('fail', 'rejected') for r in results)
+    parts = []
+    if ups: parts.append(f"클립을 올렸어요 {', '.join(ups)}")
+    if 'stop:quota' in results: parts.append('오늘 한도라 다음 확인 때 이어서 올려요')
+    if fails: parts.append(f'작업 {fails}개가 실패했어요. 사이트 경기 관리에서 확인해 주세요')
+    return ' · '.join(parts) or None
 
 
 def youtube_runner(env, client, client_secret):
@@ -63,10 +83,13 @@ def main():
     ap.add_argument('--game', metavar='YYYY-MM-DD', help='그날 우리 조 리그 경기의 클립 작업을 만들고 이어서 처리')
     ap.add_argument('--squad', choices=['A', 'B'], help='그날 우리 경기가 둘일 때 조 고르기')
     ap.add_argument('--yes', action='store_true', help='--game의 업로드 동의 질문에 y로 답한 것으로 본다')
+    ap.add_argument('--watch', action='store_true',
+                    help='launchd용: 클립 없는 끝난 경기를 맥 확인 창으로 묻고, 동의한 경기와 남은 작업을 처리')
     a = ap.parse_args()
     env = load_env(a.env)
     client_secret = env.get('YOUTUBE_CLIENT_SECRET') or os.path.join(ROOT, 'secrets', 'client_secret.json')
 
+    if a.watch and (a.game or a.login): sys.exit('--watch는 --game·--login과 같이 쓰지 않아요.')
     if a.game and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', a.game): sys.exit('--game은 2026-07-04처럼 써 주세요.')
     if a.login:
         from youtube_client import login
@@ -76,6 +99,12 @@ def main():
 
     if not env.get('CLIP_WORKER_URL') or not env.get('CLIP_WORKER_TOKEN'):
         sys.exit('.env에 CLIP_WORKER_URL과 CLIP_WORKER_TOKEN을 넣어 주세요. (.env.example 참고)')
+    if a.watch:
+        print(f'[작업기] 확인 {dt.datetime.now():%Y-%m-%d %H:%M}', flush=True)
+        if watch.battery_low(): return print('[작업기] 배터리가 20% 미만이라 다음 확인 때 해요', flush=True)
+    lock = take_lock(os.path.join(ROOT, 'state', 'worker.lock'))  # 끝날 때까지 쥐고 있는다
+    if lock is None: return print('[작업기] 다른 작업기가 실행 중이에요. 끝나면 다시 실행해 주세요', flush=True)
+    if a.watch: watch.keep_awake()
     client = WorkerClient(env['CLIP_WORKER_URL'], env['CLIP_WORKER_TOKEN'])
     runner = youtube_runner(env, client, client_secret)
     if runner is None:
@@ -83,6 +112,9 @@ def main():
     try:
         hello = client.hello(wp.WORKER_VERSION, youtube_ready=runner is not None)
         print(f"[작업기] 연결됨 · 오늘 올린 클립 {hello['uploads_today']}/{hello['daily_upload_limit']}", flush=True)
+        if a.watch:
+            watch.check(client, os.path.join(ROOT, 'state', 'watch.json'), watch.ask_dialog, notify, watch.now_utc(),
+                        say=lambda s: print(s, flush=True))
         if a.game:
             made = wp.request_game(client, a.game, squad=a.squad, assume_yes=a.yes)
             if made not in ('requested', 'in_progress'): return
@@ -92,10 +124,12 @@ def main():
             try: results.append(runner.sync(force=changed))
             except Exception as e: results.append(f'stop:sync {type(e).__name__}')  # 맞추기는 다음 실행 때 다시 한다
     except (AuthError, ContractError) as e:
+        if a.watch: notify('작업기를 확인해 주세요: 토큰이나 버전이 맞지 않아요')
         sys.exit(f'[작업기] {e}')
     except WorkerError as e:
         sys.exit(f'[작업기] {e} · 잠시 뒤 다시 실행해 주세요')
     shown = [r for r in results if r != 'sync:skip']
+    if a.watch and watch_summary(results): notify(watch_summary(results))
     if not shown: print('[작업기] 할 일이 없어요', flush=True)
     for r in shown: print(f'[작업기] {r}', flush=True)
 

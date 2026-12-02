@@ -12,6 +12,7 @@ import metros_clipper as m  # noqa: E402
 from clip_worker_client import AuthError, ConflictError, ContractError, RejectedError, ServerError, WorkerClient  # noqa: E402
 from record_from_task import record_from_task  # noqa: E402
 from report_from_pas import report_from_pas, video_issue  # noqa: E402
+import watch  # noqa: E402
 import worker_pipeline as wp  # noqa: E402
 
 P1, P2, P3 = ('00000000-0000-0000-0000-00000000000%d' % i for i in (1, 2, 3))
@@ -284,6 +285,96 @@ class RequestGame(unittest.TestCase):
         for st in ('queued', 'analyzing', 'uploading', 'review'):
             out, site, asked = self.run_req([dict(G_A, job_status=st)])
             self.assertEqual((out, site.requested, asked), ('in_progress', [], []), st)
+
+
+class FakePendingSite:
+    def __init__(self, games):
+        self.games, self.requested, self.since = games, [], None
+
+    def pending(self, since):
+        self.since = since; return {'games': self.games}
+
+    def request(self, game_id):
+        if game_id == 'game-clash': raise ConflictError('clip-worker request HTTP 409 has_clips')
+        self.requested.append(game_id); return {'job_id': 'job-' + game_id}
+
+
+class Watch(unittest.TestCase):
+    """확인 모드 (사이트 ADR-0057): 창에서 올리기를 누른 경기만 작업을 만들고, 영상 없는 경기는 5번까지만 확인한다"""
+    NOW = __import__('datetime').datetime(2026, 12, 31, 16, 0, tzinfo=__import__('datetime').timezone.utc)  # KST 2027-01-01 01:00
+
+    def setUp(self):
+        import tempfile
+        self.dir = tempfile.TemporaryDirectory(); self.state = os.path.join(self.dir.name, 'watch.json')
+
+    def tearDown(self): self.dir.cleanup()
+
+    def run_check(self, games, agree=True):
+        site, asked, notes = FakePendingSite(games), [], []
+        made = watch.check(site, self.state, ask=lambda t: asked.append(t) or agree, notify=notes.append,
+                           now=self.NOW, say=lambda s: None)
+        return made, site, asked, notes
+
+    def test_since_is_jan_first_kst(self):
+        _, site, _, _ = self.run_check([])
+        self.assertEqual(site.since, '2027-01-01')
+
+    def test_agree_requests_every_ready_game(self):
+        made, site, asked, _ = self.run_check([G_A, G_B])
+        self.assertEqual(site.requested, ['game-a', 'game-b'])
+        self.assertEqual([g['game_id'] for g in made], ['game-a', 'game-b'])
+        self.assertIn('일부공개', asked[0]); self.assertIn('롯데면세점', asked[0]); self.assertIn('2개', asked[0])
+
+    def test_no_consent_no_request_and_asks_again(self):
+        made, site, asked, _ = self.run_check([G_A], agree=False)
+        self.assertEqual((made, site.requested, len(asked)), ([], [], 1))
+        made, site, asked, _ = self.run_check([G_A], agree=False)
+        self.assertEqual((site.requested, len(asked)), ([], 1))   # 다음 확인 때 다시 묻는다
+
+    def test_nothing_ready_no_dialog(self):
+        _, site, asked, _ = self.run_check([dict(G_A, has_association_video=False)])
+        self.assertEqual((site.requested, asked), ([], []))
+
+    def test_no_video_checked_five_times_then_notified_once(self):
+        g = dict(G_A, has_association_video=False)
+        notes = []
+        for _ in range(4): notes += self.run_check([g])[3]
+        self.assertEqual(notes, [])
+        notes += self.run_check([g])[3]
+        self.assertEqual(len(notes), 1); self.assertIn('롯데면세점', notes[0])
+        for _ in range(3): notes += self.run_check([g])[3]
+        self.assertEqual(len(notes), 1)                           # 5번째 뒤로는 더 확인하지 않는다
+        _, site, asked, _ = self.run_check([dict(g, has_association_video=True)])
+        self.assertEqual((site.requested, asked), ([], []))       # 확인을 끝낸 경기는 묻지 않는다(--game으로 만든다)
+
+    def test_games_leaving_pending_are_forgotten(self):
+        g = dict(G_A, has_association_video=False)
+        for _ in range(4): self.run_check([g])
+        self.run_check([])                                       # 작업이 생겨 목록에서 빠짐
+        notes = []
+        for _ in range(4): notes += self.run_check([g])[3]
+        self.assertEqual(notes, [])                               # 횟수를 처음부터 센다
+
+    def test_conflict_skips_that_game_only(self):
+        made, site, _, _ = self.run_check([dict(G_A, game_id='game-clash'), G_B])
+        self.assertEqual((site.requested, [g['game_id'] for g in made]), (['game-b'], ['game-b']))
+
+    def test_dialog_text_lists_at_most_eight(self):
+        games = [dict(G_A, game_id=f'g{i}', date=f'2026-07-{i + 1:02d}') for i in range(11)]
+        text = watch.dialog_text(games)
+        self.assertIn('11개', text); self.assertIn('외 3경기', text); self.assertNotIn('2026-07-09', text)
+
+    def test_dialog_answer(self):
+        self.assertTrue(watch.dialog_agreed(0, 'button returned:올리기, gave up:false\n'))
+        self.assertFalse(watch.dialog_agreed(0, 'button returned:, gave up:true\n'))   # 1시간 무응답
+        self.assertFalse(watch.dialog_agreed(1, ''))                                      # 나중에(취소)·창 실패
+
+    def test_battery(self):
+        on_batt = "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t%d%%; discharging; 2:00 remaining"
+        self.assertTrue(watch.parse_battery_low(on_batt % 19))
+        self.assertFalse(watch.parse_battery_low(on_batt % 20))
+        self.assertFalse(watch.parse_battery_low("Now drawing from 'AC Power'\n -InternalBattery-0\t5%; charging"))
+        self.assertFalse(watch.parse_battery_low(''))
 
 
 if __name__ == '__main__':
