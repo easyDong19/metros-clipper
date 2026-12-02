@@ -59,6 +59,8 @@ def watch_summary(results):
     parts = []
     if ups: parts.append(f"클립을 올렸어요 {', '.join(ups)}")
     if 'stop:quota' in results: parts.append('오늘 한도라 다음 확인 때 이어서 올려요')
+    reviews = results.count('report:review')
+    if reviews: parts.append(f'확인이 필요한 경기 {reviews}개: 사이트 경기 관리에서 올릴지 골라 주세요')
     if fails: parts.append(f'작업 {fails}개가 실패했어요. 사이트 경기 관리에서 확인해 주세요')
     return ' · '.join(parts) or None
 
