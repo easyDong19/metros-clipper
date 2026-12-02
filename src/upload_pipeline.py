@@ -33,9 +33,9 @@ class UploadState:
     def put(self, job, pa, entry):
         d = self._load(); d[f'{job}:{pa}'] = entry; self._save(d)
 
-    def entries(self, job):
-        """이 작업의 남은 기록 [(타석 번호, 기록)]"""
-        return [(int(k.rsplit(':', 1)[1]), v) for k, v in self._load().items() if k.rsplit(':', 1)[0] == job]
+    def entries(self):
+        """남은 기록 [(작업, 타석 번호, 기록)]"""
+        return [(k.rsplit(':', 1)[0], int(k.rsplit(':', 1)[1]), v) for k, v in self._load().items()]
 
     def drop(self, job, pa):
         d = self._load(); d.pop(f'{job}:{pa}', None); self._save(d)
@@ -106,18 +106,25 @@ class UploadRunner:
 
     def _settle(self, task):
         """사이트가 이번에 주지 않은 타석(이미 올라갔거나 빠진 타석)의 남은 기록을 정리한다"""
-        job = task['job_id']
         planned = {it['pa_no'] for it in task['items']}
-        for pa, entry in self.state.entries(job):
-            if pa in planned: continue
-            try:
-                self.client.uploaded(job, pa, entry['vid'], entry['duration'])   # 같은 영상이면 그대로 받아 준다
-            except ConflictError as e:
-                if DUPLICATE not in str(e):
-                    print(f'[작업기] {pa}번 타석 기록을 남겨 둬요: {e}', flush=True); continue
-                self._remove_videos([entry['vid']])
-                print(f'[작업기] {pa}번 타석 중복 영상을 지웠어요', flush=True)
-            self.state.drop(job, pa)
+        for job, pa, entry in self.state.entries():
+            if job == task['job_id'] and pa not in planned: self._settle_entry(job, pa, entry)
+
+    def settle_all(self):
+        """실행 시작 때(작업을 받기 전): 재생목록까지 다 넣은 남은 기록을 사이트에 맞춘다.
+        끝난 작업은 다시 받지 않으니 여기서 정리해야 중복이 남지 않는다. 덜 넣은 기록은 이어 올리기가 맡는다"""
+        for job, pa, entry in self.state.entries():
+            if entry.get('player') and entry.get('season'): self._settle_entry(job, pa, entry)
+
+    def _settle_entry(self, job, pa, entry):
+        try:
+            self.client.uploaded(job, pa, entry['vid'], entry['duration'])   # 같은 영상이면 받아 주고, 처음이면 기록한다
+        except ConflictError as e:
+            if DUPLICATE not in str(e):
+                print(f'[작업기] {pa}번 타석 기록을 남겨 둬요: {e}', flush=True); return
+            self._remove_videos([entry['vid']])
+            print(f'[작업기] {pa}번 타석 중복 영상을 지웠어요', flush=True)
+        self.state.drop(job, pa)
 
     def _remove_videos(self, vids):
         """우리 재생목록에서 그 영상 항목을 지우고 영상을 지운다"""

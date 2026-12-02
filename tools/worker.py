@@ -182,6 +182,9 @@ def main():
             print(f'[작업기] 유튜브가 막아서 {until}까지 쉬어요 (state/cooldown.json을 지우면 바로 해요)', flush=True)
             progress.update(stage='유튜브가 막아서 쉬는 중', detail=f'{until}까지', finished_at=time.time())
             return
+        if runner is not None:
+            try: runner.settle_all()   # 지난 실행이 남긴 올린 영상 기록(중복이면 지운다)
+            except Exception as e: print(f'[작업기] 남은 기록 정리는 다음 실행 때: {type(e).__name__}', flush=True)
         results = wp.run_all(client, youtube=runner, pause=lambda: rest(rz.DOWNLOAD_PAUSE, '쉬는 중'))
         if 'stop:bot' in results: cooldown.start()
         if runner is not None and 'stop:bot' not in results:

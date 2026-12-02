@@ -284,6 +284,19 @@ class Upload(unittest.TestCase):
             self.assertEqual(svc.count('videos.delete'), 0)
             self.assertIsNotNone(UploadState(os.path.join(tmp, 'uploads.json')).get('job-1', 1))
 
+    def test_settle_all_at_run_start_handles_finished_jobs(self):
+        """작업이 이미 끝나 다시 받지 않는 경기의 중복도 실행 시작 때 지운다. 재생목록에 다 넣지 못한 기록은 이어 올리기 몫"""
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = FakeService(); self.leftover(tmp, svc)
+            st = UploadState(os.path.join(tmp, 'uploads.json'))
+            st.put('job-1', 7, {'vid': 'VidHalf0001', 'duration': 50, 'player': True, 'season': False})
+            r, _, site = runner(tmp, svc=svc, site=self.settle_site('이 타석은 다른 영상으로 이미 올렸어요'))
+            r.settle_all()
+            self.assertNotIn('VidDup00001', svc.vids)
+            self.assertIsNone(st.get('job-1', 1))
+            self.assertIsNotNone(st.get('job-1', 7))
+            self.assertEqual([c[1] for c in site.calls if c[0] in ('probe', 'uploaded')], [1])
+
     def test_takedown_deletes_playlist_items_then_video(self):
         with tempfile.TemporaryDirectory() as tmp:
             svc = FakeService(); svc.vids |= {'VidDown0001', 'VidKeep0001'}
