@@ -128,6 +128,8 @@ def main():
         sys.exit(f'[작업기] {e}')
     except WorkerError as e:
         sys.exit(f'[작업기] {e} · 잠시 뒤 다시 실행해 주세요')
+    freed = wp.sweep_media()
+    if freed: results.append(f'clean:{freed / 1e9:.1f}GB')
     shown = [r for r in results if r != 'sync:skip']
     if a.watch and watch_summary(results): notify(watch_summary(results))
     if not shown: print('[작업기] 할 일이 없어요', flush=True)

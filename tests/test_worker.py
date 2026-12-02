@@ -377,5 +377,79 @@ class Watch(unittest.TestCase):
         self.assertFalse(watch.parse_battery_low(''))
 
 
+class MediaCleanup(unittest.TestCase):
+    """원본 정리: 작업기가 만든 폴더(표식)에서만, 작업이 끝났거나 오래된 영상만 지운다. signals.json은 남긴다"""
+
+    def setUp(self):
+        import tempfile
+        self.dir = tempfile.TemporaryDirectory()
+        self.old_root, wp.ROOT = wp.ROOT, self.dir.name
+
+    def tearDown(self):
+        wp.ROOT = self.old_root; self.dir.cleanup()
+
+    def make(self, vid, owned=True, files=('analysis_360p.mp4', 'source_720p.mp4', 'signals.json',
+                                           'clips/job-abcd_pa001.mp4', 'clips/other-jo_pa001.mp4')):
+        out = wp.video_dir(vid) if owned else os.path.join(self.dir.name, f'out_{vid}')
+        os.makedirs(os.path.join(out, 'clips'), exist_ok=True)
+        for f in files:
+            with open(os.path.join(out, f), 'w') as fh: fh.write('x' * 10)
+        return out
+
+    def left(self, out):
+        return sorted(os.path.relpath(os.path.join(d, f), out) for d, _, fs in os.walk(out) for f in fs)
+
+    def test_release_after_all_uploaded(self):
+        out = self.make('VidOwned001')
+        freed = wp.release_media({'job_id': 'job-abcd-1234', 'items': [{'source_video_id': 'VidOwned001'}]})
+        self.assertEqual(freed, 30)
+        self.assertEqual(self.left(out), ['.worker', 'clips/other-jo_pa001.mp4', 'signals.json'])
+
+    def test_unowned_dir_untouched(self):
+        out = self.make('VidHandMade', owned=False)
+        before = self.left(out)
+        self.assertEqual(wp.release_media({'job_id': 'job-abcd', 'items': [{'source_video_id': 'VidHandMade'}]}), 0)
+        self.assertEqual(wp.sweep_media(days=0, now=lambda: 4e9), 0)
+        self.assertEqual(self.left(out), before)
+
+    def test_sweep_only_old_media(self):
+        out = self.make('VidOwned002')
+        old = __import__('time').time() - 15 * 86400
+        os.utime(os.path.join(out, 'source_720p.mp4'), (old, old))
+        os.utime(os.path.join(out, 'signals.json'), (old, old))
+        self.assertEqual(wp.sweep_media(), 10)
+        self.assertNotIn('source_720p.mp4', self.left(out))
+        self.assertIn('analysis_360p.mp4', self.left(out)); self.assertIn('signals.json', self.left(out))
+
+    def test_analysis_video_dropped_after_signals_and_not_redownloaded(self):
+        calls = []
+        def fake_download(url, out, need_src=True):
+            calls.append(url); a = os.path.join(out, 'analysis_360p.mp4'); open(a, 'w').close(); return a, None
+        old = (m.download, m.analyze, wp.run_alignment, wp.known_sides)
+        m.download, m.analyze = fake_download, lambda a: {'rows': []}
+        wp.run_alignment, wp.known_sides = (lambda rows, rec, known: ({'freezes': []}, ('res', 1.0, 'top'))), (lambda: {})
+        try:
+            wp.analyze_video('VidNew00001', [])
+            out = os.path.join(self.dir.name, 'out_VidNew00001')
+            self.assertEqual(self.left(out), ['.worker', 'signals.json'])
+            wp.analyze_video('VidNew00001', [])                     # 신호 캐시가 있으면 다시 받지 않는다
+            self.assertEqual(len(calls), 1)
+        finally:
+            m.download, m.analyze, wp.run_alignment, wp.known_sides = old
+
+    def test_upload_task_releases_only_when_job_done(self):
+        out = self.make('VidOwned003')
+        task = {'kind': 'upload', 'job_id': 'job-abcd', 'items': [{'source_video_id': 'VidOwned003'}]}
+        class YT:
+            def __init__(self, r): self.r = r
+            def upload(self, t): return self.r
+        self.assertEqual(wp._youtube_task(YT('upload:9/28'), task), 'upload:9/28')
+        self.assertIn('source_720p.mp4', self.left(out))
+        self.assertEqual(wp._youtube_task(YT('stop:quota'), task), 'stop:quota')
+        self.assertIn('source_720p.mp4', self.left(out))
+        self.assertEqual(wp._youtube_task(YT('upload:28/28'), task), 'upload:28/28')
+        self.assertNotIn('source_720p.mp4', self.left(out))
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=1)
