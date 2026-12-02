@@ -350,6 +350,23 @@ def _smooth_half(hs, minh):
     return hs
 
 
+def _fill_unlit_start(hs):
+    """영상 처음에 공격 표시등이 둘 다 꺼진 구간은 처음 켜진 쪽의 반대 공격으로 본다.
+    2/21 MBC청룡전: 기록원이 1회초에 초 버튼을 안 눌러 우리 1회 타석을 놓치고 이닝이 하나씩 밀렸다(비용 0.79).
+    처음 켜진 쪽은 90초 넘게 이어진 첫 표시등이다(2/21은 꺼진 1회초 중간에 초 표시등이 10초 깜빡였다).
+    진짜 반 이닝은 90초 안에 끝나지 않는다. 경기 전 장면이면 투구·타자가 없어 타석이 생기지 않는다"""
+    if not hs or hs[0] != (0, 0): return hs
+    k, n, need = 0, len(hs), int(90 / STEP_SEC)
+    while k < n:
+        e = k
+        while e < n and hs[e] == hs[k]: e += 1
+        if hs[k] != (0, 0) and e - k >= need:
+            other = (0, 1) if hs[k][0] else (1, 0)
+            return [other] * k + list(hs[k:])
+        k = e
+    return hs
+
+
 def segment(rows, team_row, cuts=(), starts_mid=False, ends_mid=False):
     n = len(rows); dt = STEP_SEC
     t = [r['t'] for r in rows]
@@ -369,6 +386,7 @@ def segment(rows, team_row, cuts=(), starts_mid=False, ends_mid=False):
                 and min(rows[k0 - 1]['O'], rows[max(k0 - 2, 0)]['O']) >= 1:
             for q in range(k0, k1): hs[q] = A
     hs = _smooth_half(hs, int(10 / dt))
+    hs = _fill_unlit_start(hs)
     st = [(hs[i][0], hs[i][1], r['B'], r['S'], r['O']) for i, r in enumerate(rows)]
     half = ['top' if s[0] else 'bot' if s[1] else None for s in st]
     bounds, pitch = [(0, '시작')], []
