@@ -11,7 +11,7 @@
 - 팀원 채널 영상(미러)은 1차 범위 밖이다(계획 D5).
 - 분석 순서는 main()과 같다: 건강검사 -> 긴 정지 마스킹 -> 윗줄/아랫줄 둘 다 분할·정렬 -> 비용 낮은 쪽.
 """
-import contextlib, io, json, os, subprocess, sys
+import contextlib, glob, io, json, os, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import metros_clipper as m  # noqa: E402
@@ -67,14 +67,72 @@ def known_sides():
     return m.db_sides(db, m.switch_hitters(db))
 
 
+# 원본 정리 ----------------------------------------------------------------------------------------
+# 작업기가 만든 out_<id>/에만 표식 파일을 둔다. 원본 영상은 표식이 있는 폴더에서만 지운다.
+# 표식이 없는 폴더(작업기 전에 손으로 만든 분석·검증용)는 건드리지 않는다. signals.json은 남긴다(다시 분석할 때 캐시).
+MARK = '.worker'
+MEDIA = ('analysis_360p.mp4', 'source_720p.mp4')
+SWEEP_DAYS = 14
+
+
+def video_dir(video_id):
+    out = os.path.join(ROOT, f'out_{video_id}')
+    if not os.path.isdir(out):
+        os.makedirs(out); open(os.path.join(out, MARK), 'w').close()
+    return out
+
+
+def _owned(out):
+    return os.path.exists(os.path.join(out, MARK))
+
+
+def _remove(paths):
+    freed = 0
+    for p in paths:
+        try: freed += os.path.getsize(p); os.remove(p)
+        except OSError: pass
+    return freed
+
+
+def drop_analysis_video(video_id):
+    """신호를 저장한 뒤 360p 분석 영상을 지운다(표식 있는 폴더만)"""
+    out = os.path.join(ROOT, f'out_{video_id}')
+    if _owned(out) and os.path.exists(os.path.join(out, 'signals.json')):
+        _remove([os.path.join(out, 'analysis_360p.mp4')])
+
+
+def release_media(task):
+    """작업의 클립을 모두 올렸으면 그 영상의 원본과 이 작업의 클립 파일을 지운다. 지운 바이트 수를 돌려준다"""
+    freed = 0
+    for vid in sorted({it['source_video_id'] for it in task.get('items', [])}):
+        out = os.path.join(ROOT, f'out_{vid}')
+        if not _owned(out): continue
+        freed += _remove([os.path.join(out, f) for f in MEDIA])
+        freed += _remove(glob.glob(os.path.join(out, 'clips', f"{task['job_id'][:8]}_pa*.mp4")))
+    return freed
+
+
+def sweep_media(days=SWEEP_DAYS, now=time.time):
+    """표식 있는 폴더에서 오래(기본 14일) 손대지 않은 영상 파일을 지운다. 실패·안 올리기로 남은 원본 정리용"""
+    cutoff, paths = now() - days * 86400, []
+    for out in glob.glob(os.path.join(ROOT, 'out_*')):
+        if not _owned(out): continue
+        for p in [os.path.join(out, f) for f in MEDIA] + glob.glob(os.path.join(out, 'clips', '*.mp4')):
+            try:
+                if os.path.getmtime(p) < cutoff: paths.append(p)
+            except OSError: pass
+    return _remove(paths)
+
+
 def analyze_video(video_id, rec):
-    """영상 하나를 받아 분석한다. 신호는 out_<id>/signals.json에 캐시한다"""
-    out = os.path.join(ROOT, f'out_{video_id}'); os.makedirs(out, exist_ok=True)
-    ana, _ = m.download(f'https://www.youtube.com/watch?v={video_id}', out, need_src=False)
+    """영상 하나를 받아 분석한다. 신호는 out_<id>/signals.json에 캐시하고, 캐시가 있으면 영상을 받지 않는다"""
+    out = video_dir(video_id)
     cache = os.path.join(out, 'signals.json')
     if os.path.exists(cache): sig = json.load(open(cache))
     else:
+        ana, _ = m.download(f'https://www.youtube.com/watch?v={video_id}', out, need_src=False)
         sig = m.analyze(ana); json.dump(sig, open(cache, 'w'))
+        drop_analysis_video(video_id)
     hl, best = run_alignment(sig['rows'], rec, known_sides())
     if best is None: raise WorkerStop('우리 팀 타석을 찾지 못함')
     res, cost, tr = best
@@ -85,7 +143,7 @@ def cut_clip(task, item, channel_of=channel_of):
     """업로드할 타석을 720p 원본에서 다시 인코딩하지 않고 자른다. (파일 경로, 길이 초)를 돌려준다"""
     vid = item['source_video_id']
     if item['source_channel'] != 'association' or channel_of(vid) != ASSOCIATION_CHANNEL_ID: raise ChannelNotAllowed(vid)
-    out = os.path.join(ROOT, f'out_{vid}'); os.makedirs(os.path.join(out, 'clips'), exist_ok=True)
+    out = video_dir(vid); os.makedirs(os.path.join(out, 'clips'), exist_ok=True)
     _, src = m.download(f'https://www.youtube.com/watch?v={vid}', out, need_src=True)
     path = os.path.join(out, 'clips', f"{task['job_id'][:8]}_pa{item['pa_no']:03d}.mp4")
     if not os.path.exists(path):
@@ -139,7 +197,11 @@ def _youtube_task(youtube, task):
     """업로드·내리기 중 오류는 작업을 실패로 바꾸지 않는다. 이번 실행을 멈추고, 임대가 끝난 뒤 다시 실행하면 잇는다"""
     from quota import QuotaExceeded
     try:
-        return youtube.upload(task) if task['kind'] == 'upload' else youtube.takedown(task)
+        if task['kind'] != 'upload': return youtube.takedown(task)
+        r = youtube.upload(task)
+        done = r.startswith('upload:') and len(set(r[7:].split('/'))) == 1
+        if done: release_media(task)  # 이 작업의 클립을 모두 올렸으면 원본은 더 쓰지 않는다
+        return r
     except QuotaExceeded:
         return 'stop:quota'
     except Exception as e:
