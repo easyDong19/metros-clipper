@@ -1,0 +1,221 @@
+"""끊김·유튜브 차단 대비 단위 테스트 — 영상·네트워크 없이.
+
+cd tests && python test_resilience.py
+끊김은 실패가 아니다(연결을 기다렸다 잇는다). 봇 확인·429는 다시 두드리지 않고 하루 쉰다. 영상이 사라졌으면 실패.
+"""
+import datetime as dt, os, subprocess, sys, tempfile, unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, 'src'))
+sys.path.insert(0, os.path.join(ROOT, 'tools'))
+
+import resilience as rz  # noqa: E402
+import worker_pipeline as wp  # noqa: E402
+from clip_worker_client import ConflictError, ServerError  # noqa: E402
+from test_worker import TASK  # noqa: E402
+
+BOT = 'ERROR: [youtube] abc: Sign in to confirm you’re not a bot. Use --cookies-from-browser'
+GONE = 'ERROR: [youtube] abc: Video unavailable. This video has been removed by the uploader'
+NET = 'ERROR: [youtube] abc: Unable to download webpage: <urlopen error [Errno 8] nodename nor servname provided>'
+
+
+def ytdlp_error(stderr):
+    return subprocess.CalledProcessError(1, [sys.executable, '-m', 'yt_dlp', 'x'], stderr=stderr)
+
+
+class HttpErr(Exception):
+    """googleapiclient HttpError 모양"""
+
+    def __init__(self, status, reason):
+        self.resp = type('R', (), {'status': status})()
+        self.content = ('{"error": {"errors": [{"reason": "%s"}]}}' % reason).encode()
+
+
+class Classify(unittest.TestCase):
+    def test_ytdlp_messages(self):
+        self.assertEqual(rz.classify_ytdlp(BOT), 'bot')
+        self.assertEqual(rz.classify_ytdlp('ERROR: HTTP Error 429: Too Many Requests'), 'bot')
+        self.assertEqual(rz.classify_ytdlp(GONE), 'gone')
+        self.assertEqual(rz.classify_ytdlp('ERROR: [youtube] aaaaaaaaaaa: This video is unavailable'), 'gone')
+        self.assertEqual(rz.classify_ytdlp('ERROR: Private video. Sign in if you have been granted access'), 'gone')
+        self.assertEqual(rz.classify_ytdlp(NET), 'transient')
+        self.assertEqual(rz.classify_ytdlp('ERROR: HTTP Error 403: Forbidden'), 'transient')
+        self.assertEqual(rz.classify_ytdlp(None), 'transient')
+
+    def test_ytdlp_failures_become_stop_kinds(self):
+        def run(err):
+            def fn(): raise err
+            return wp._yt(fn)
+        with self.assertRaises(rz.BotBlocked): run(ytdlp_error(BOT))
+        with self.assertRaises(wp.VideoGone): run(ytdlp_error(GONE))
+        with self.assertRaises(rz.Transient): run(ytdlp_error(NET))
+        with self.assertRaises(rz.Transient): run(subprocess.TimeoutExpired('yt_dlp', 120))
+        ffmpeg = subprocess.CalledProcessError(1, ['ffmpeg', '-i', 'x'])
+        with self.assertRaises(subprocess.CalledProcessError): run(ffmpeg)   # yt-dlp 아닌 오류는 그대로
+
+    def test_upload_errors(self):
+        self.assertEqual(rz.classify_upload_error(ConnectionResetError()), 'transient')
+        self.assertEqual(rz.classify_upload_error(TimeoutError()), 'transient')
+        self.assertEqual(rz.classify_upload_error(ServerError('clip-worker 연결 실패')), 'transient')
+        self.assertEqual(rz.classify_upload_error(HttpErr(503, 'backendError')), 'transient')
+        self.assertEqual(rz.classify_upload_error(HttpErr(400, 'uploadLimitExceeded')), 'limit')
+        self.assertEqual(rz.classify_upload_error(HttpErr(403, 'quotaExceeded')), 'limit')
+        self.assertEqual(rz.classify_upload_error(HttpErr(429, '')), 'bot')
+        self.assertEqual(rz.classify_upload_error(HttpErr(403, 'rateLimitExceeded')), 'bot')
+        self.assertEqual(rz.classify_upload_error(HttpErr(403, 'forbidden')), 'stop')
+        self.assertEqual(rz.classify_upload_error(ValueError('x')), 'stop')
+
+
+class Waiting(unittest.TestCase):
+    def test_wait_online_until_back(self):
+        answers, slept = [False, False, True], []
+        self.assertTrue(rz.wait_online(lambda: answers.pop(0), slept.append, say=lambda s: None))
+        self.assertEqual(slept, [30, 30])
+
+    def test_wait_online_gives_up_after_ten_minutes(self):
+        slept = []
+        self.assertFalse(rz.wait_online(lambda: False, slept.append, say=lambda s: None))
+        self.assertEqual(sum(slept), 600)
+
+    def test_retrying(self):
+        calls = []
+        def flaky():
+            calls.append(1)
+            if len(calls) < 2: raise rz.Transient()
+            return 'ok'
+        self.assertEqual(rz.retrying(flaky, check=lambda: True, sleep=lambda s: None), 'ok')
+        with self.assertRaises(rz.Transient):
+            rz.retrying(lambda: (_ for _ in ()).throw(ConnectionError()), check=lambda: True, sleep=lambda s: None)
+        with self.assertRaises(ValueError):                                     # 끊김이 아니면 그대로
+            rz.retrying(lambda: (_ for _ in ()).throw(ValueError()), check=lambda: True, sleep=lambda s: None)
+
+
+class FakeSite:
+    def __init__(self, task=TASK, report=None):
+        self.task, self.sent, self._report = task, [], report
+
+    def claim(self, youtube_ready): return {'task': self.task}
+    def fail(self, *a): self.sent.append(('fail',) + a); return {}
+
+    def report(self, body):
+        if self._report: return self._report(body)
+        self.sent.append(('report',)); return {'status': 'uploading'}
+
+
+class TickInterrupted(unittest.TestCase):
+    """끊김이면 작업을 실패로 바꾸지 않는다"""
+
+    def tick(self, site, analyze, online=True, youtube=None):
+        return wp.tick(site, analyze=analyze, youtube=youtube, check=lambda: online, sleep=lambda s: None)
+
+    def test_transient_then_ok_reports(self):
+        tries = []
+        def analyze(t):
+            tries.append(1)
+            if len(tries) == 1: raise rz.Transient()
+            return {'op': 'report'}
+        site = FakeSite()
+        self.assertEqual(self.tick(site, analyze), 'report:uploading')
+        self.assertEqual(site.sent, [('report',)])
+
+    def test_still_offline_stops_without_fail(self):
+        def analyze(t): raise rz.Transient()
+        site = FakeSite()
+        self.assertEqual(self.tick(site, analyze, online=False), 'stop:offline')
+        self.assertEqual(self.tick(site, analyze, online=True), 'stop:download')   # 인터넷은 되는데 계속 못 받음
+        self.assertEqual(site.sent, [])
+
+    def test_bot_block_stops_without_fail(self):
+        def analyze(t): raise rz.BotBlocked()
+        site = FakeSite()
+        self.assertEqual(self.tick(site, analyze), 'stop:bot')
+        self.assertEqual(site.sent, [])
+
+    def test_gone_video_is_a_real_failure(self):
+        def analyze(t): raise wp.VideoGone()
+        site = FakeSite()
+        self.assertEqual(self.tick(site, analyze), 'fail')
+        self.assertEqual(site.sent, [('fail', 'job-1', 'analyze', 'video_unavailable')])
+
+    def test_report_after_lease_lost(self):
+        def lost(body): raise ConflictError('clip-worker report HTTP 409')
+        self.assertEqual(self.tick(FakeSite(report=lost), lambda t: {'op': 'report'}), 'stop:lease')
+
+    def test_report_retried_when_connection_drops(self):
+        tries = []
+        def report(body):
+            tries.append(1)
+            if len(tries) == 1: raise ServerError('clip-worker report 연결 실패: URLError')
+            return {'status': 'review'}
+        self.assertEqual(self.tick(FakeSite(report=report), lambda t: {'op': 'report'}), 'report:review')
+
+
+class UploadInterrupted(unittest.TestCase):
+    TASK = {'kind': 'upload', 'job_id': 'job-x', 'items': []}
+
+    def run_upload(self, errors, online=True):
+        calls = []
+        class YT:
+            def upload(self, task):
+                calls.append(1)
+                if errors: raise errors.pop(0)
+                return 'upload:28/28'
+        r = wp._youtube_task(YT(), self.TASK, check=lambda: online, sleep=lambda s: None)
+        return r, len(calls)
+
+    def test_connection_drop_resumes(self):
+        self.assertEqual(self.run_upload([ConnectionResetError()]), ('upload:28/28', 2))
+
+    def test_offline_stops(self):
+        self.assertEqual(self.run_upload([TimeoutError(), TimeoutError()], online=False)[0], 'stop:offline')
+
+    def test_limits_and_blocks_stop_without_retry(self):
+        self.assertEqual(self.run_upload([HttpErr(400, 'uploadLimitExceeded')]), ('stop:limit', 1))
+        self.assertEqual(self.run_upload([HttpErr(429, '')]), ('stop:bot', 1))
+        self.assertEqual(self.run_upload([rz.BotBlocked()]), ('stop:bot', 1))
+        self.assertEqual(self.run_upload([HttpErr(403, 'forbidden')]), ('stop:upload HttpErr', 1))
+
+
+class Pacing(unittest.TestCase):
+    def test_pause_after_analysis_not_after_stop(self):
+        queue, paused = [TASK, TASK, None], []
+        class Site(FakeSite):
+            def claim(self, youtube_ready): return {'task': queue.pop(0)}
+        out = wp.run_all(Site(), analyze=lambda t: {'op': 'report'}, pause=lambda: paused.append(1))
+        self.assertEqual((out, len(paused)), (['report:uploading', 'report:uploading'], 2))
+        paused.clear()
+        out = wp.run_all(FakeSite(task={'kind': 'upload', 'job_id': 'j'}), analyze=lambda t: None,
+                         pause=lambda: paused.append(1))
+        self.assertEqual((out, paused), (['skip:upload'], []))
+
+    def test_pause_span(self):
+        got = []
+        rz.pause(rz.DOWNLOAD_PAUSE, sleep=got.append, rand=lambda a, b: (a, b))
+        self.assertEqual(got, [(60, 180)])
+
+
+class CooldownState(unittest.TestCase):
+    def test_start_and_expire(self):
+        now = [dt.datetime(2026, 12, 2, 3, 0, tzinfo=dt.timezone.utc)]
+        with tempfile.TemporaryDirectory() as d:
+            c = rz.Cooldown(os.path.join(d, 'cooldown.json'), now=lambda: now[0])
+            self.assertFalse(c.active())
+            c.start()
+            self.assertTrue(c.active())
+            now[0] += dt.timedelta(hours=24, seconds=1)
+            self.assertFalse(c.active())
+
+
+class Summary(unittest.TestCase):
+    def test_messages(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('worker_cli', os.path.join(ROOT, 'tools', 'worker.py'))
+        w = importlib.util.module_from_spec(spec); spec.loader.exec_module(w)
+        self.assertIn('24시간', w.watch_summary(['stop:bot']))
+        self.assertIn('yt-dlp', w.watch_summary(['stop:download']))
+        self.assertIn('한도', w.watch_summary(['upload:40/40', 'stop:limit']))
+        self.assertIsNone(w.watch_summary(['stop:offline']))              # 끊김은 조용히 다음 확인 때 잇는다
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=1)

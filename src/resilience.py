@@ -1,0 +1,135 @@
+"""끊김과 유튜브 차단 대비 (사이트 ADR-0057 확인 모드에서 며칠씩 돌 때).
+
+- 끊김(인터넷·맥 잠자기·연결 오류)은 실패가 아니다. 30초마다 연결을 확인하고, 돌아오면 그 자리에서 잇는다.
+  10분 넘게 안 돌아오면 이번 실행만 멈추고 다음 확인 때 잇는다. 작업을 실패로 바꾸지 않는다.
+- 유튜브가 봇 확인·요청 과다(429)로 막으면 다시 두드리지 않는다. 24시간 쉬고(state/cooldown.json) 알린다.
+  우회(프록시·쿠키·브라우저 흉내)는 하지 않는다. 받는 영상은 허락받은 협회 채널뿐이다.
+- 영상이 사라졌거나 비공개면 다시 해도 소용없으니 실패로 둔다.
+- 받기·올리기는 한 번에 하나씩, 사이에 쉬는 시간을 둔다(pace).
+"""
+import datetime as dt, http.client, json, os, random, socket, ssl, time, urllib.error, urllib.request
+
+CHECK_URLS = ('https://www.youtube.com/generate_204',)
+CHECK_EVERY = 30
+WAIT_LIMIT = 600
+RETRIES = 3
+COOLDOWN_HOURS = 24
+DOWNLOAD_PAUSE = (60, 180)   # 영상 하나 받은 뒤 쉬는 시간(초)
+UPLOAD_PAUSE = (15, 45)      # 클립 하나 올린 뒤 쉬는 시간(초)
+
+NETWORK_ERRORS = (urllib.error.URLError, ConnectionError, TimeoutError, socket.timeout, socket.gaierror, ssl.SSLError,
+                  http.client.HTTPException)
+
+BOT_SIGNS = ('not a bot', 'http error 429', 'too many requests', 'rate-limited', 'rate limited')
+GONE_SIGNS = ('video unavailable', 'video is unavailable', 'private video', 'has been removed', 'members-only', 'this video is not available',
+              'account associated with this video has been terminated')
+
+
+class Transient(Exception):
+    """잠깐의 끊김. 연결이 돌아오면 다시 하면 된다"""
+
+
+class BotBlocked(Exception):
+    """유튜브가 이 맥의 요청을 막았다(봇 확인·429). 하루 쉰다"""
+
+
+def classify_ytdlp(text):
+    """yt-dlp 오류 출력 → 'bot' · 'gone' · 'transient'"""
+    t = (text or '').lower()
+    if any(s in t for s in BOT_SIGNS): return 'bot'
+    if any(s in t for s in GONE_SIGNS): return 'gone'
+    return 'transient'
+
+
+def http_reason(e):
+    """googleapiclient HttpError의 (상태, 이유). 다른 예외면 (None, '')"""
+    status = getattr(getattr(e, 'resp', None), 'status', None)
+    if status is None: return None, ''
+    try: reason = json.loads(e.content.decode())['error']['errors'][0]['reason']
+    except Exception: reason = ''
+    return int(status), reason
+
+
+def is_network_error(e):
+    """인터넷이 끊겼을 때 나는 오류(구글 라이브러리의 연결 오류 포함)"""
+    if isinstance(e, (Transient,) + NETWORK_ERRORS): return True
+    mod, name = type(e).__module__, type(e).__name__
+    return mod.startswith('httplib2') or name in ('TransportError', 'ServerError')
+
+
+def classify_upload_error(e):
+    """올리기 중 오류 → 'transient'(다시) · 'limit'(오늘은 그만) · 'bot'(하루 쉼) · 'stop'(사람이 봐야 함)"""
+    if isinstance(e, BotBlocked): return 'bot'
+    if is_network_error(e): return 'transient'
+    status, reason = http_reason(e)
+    if status is None: return 'stop'
+    if reason in ('quotaExceeded', 'dailyLimitExceeded', 'uploadLimitExceeded'): return 'limit'
+    if status == 429 or reason in ('rateLimitExceeded', 'userRateLimitExceeded'): return 'bot'
+    if status >= 500: return 'transient'
+    return 'stop'
+
+
+def online(urls=CHECK_URLS, timeout=10):
+    """인터넷과 유튜브에 닿으면 True (응답 코드는 따지지 않는다)"""
+    for u in urls:
+        try: urllib.request.urlopen(urllib.request.Request(u, method='HEAD'), timeout=timeout).close()
+        except urllib.error.HTTPError: pass
+        except Exception: return False
+    return True
+
+
+def wait_online(check=online, sleep=time.sleep, every=CHECK_EVERY, limit=WAIT_LIMIT, say=print):
+    """연결이 돌아올 때까지 30초마다 확인한다. 10분 안에 돌아오면 True"""
+    waited = 0
+    while True:
+        if check(): return True
+        if waited >= limit: return False
+        if waited == 0: say('[작업기] 연결이 끊겼어요. 돌아오면 이어서 해요')
+        sleep(every); waited += every
+
+
+def retrying(fn, check=online, sleep=time.sleep, retries=RETRIES, say=print):
+    """끊김이면 잠깐 쉬고 연결을 기다렸다 다시 한다. 연결이 안 돌아오거나 계속 끊기면 Transient"""
+    for i in range(retries):
+        try: return fn()
+        except Exception as e:
+            if not is_network_error(e): raise
+            if i == retries - 1: raise Transient() from None
+            sleep(CHECK_EVERY)
+            if not wait_online(check, sleep, say=say): raise Transient() from None
+
+
+def stop_reason(check=online):
+    """끊김으로 멈출 때의 결과: 인터넷이 없으면 offline, 있는데도 계속 실패하면 download"""
+    return 'stop:offline' if not check() else 'stop:download'
+
+
+def pause(span, sleep=time.sleep, rand=random.uniform):
+    sleep(rand(*span))
+
+
+class Cooldown:
+    """유튜브가 막았을 때 쉬는 시각을 state/cooldown.json에 둔다"""
+
+    def __init__(self, path, now=lambda: dt.datetime.now(dt.timezone.utc)):
+        self.path, self.now = path, now
+
+    def until(self):
+        try:
+            with open(self.path, encoding='utf-8') as f: return dt.datetime.fromisoformat(json.load(f)['until'])
+        except (OSError, ValueError, KeyError): return None
+
+    def active(self):
+        u = self.until(); return u is not None and self.now() < u
+
+    def start(self, hours=COOLDOWN_HOURS):
+        os.makedirs(os.path.dirname(self.path) or '.', exist_ok=True)
+        until = self.now() + dt.timedelta(hours=hours)
+        with open(self.path, 'w', encoding='utf-8') as f: json.dump({'until': until.isoformat()}, f)
+        return until
+
+
+def ytdlp_kind(e):
+    """yt-dlp를 부른 subprocess 오류 → 'bot' · 'gone' · 'transient'"""
+    out = ' '.join(x for x in (getattr(e, 'stderr', None), getattr(e, 'stdout', None)) if isinstance(x, str))
+    return classify_ytdlp(out)
