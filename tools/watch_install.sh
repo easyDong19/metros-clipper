@@ -3,6 +3,8 @@
 #   bash tools/watch_install.sh            # 등록: 로그인 때와 6시간마다 worker.py --watch
 #   bash tools/watch_install.sh uninstall  # 해제
 # 기록: ~/Library/Logs/metros-clipper/watch.log
+# 우선순위: Nice 10(맥을 쓰는 동안 양보)만 둔다. ProcessType Background는 저전력 코어에만 돌려
+# 분석이 10배 느려지고(40분), 사이트 분석 임대(30분)를 넘겨 결과가 거절됐다(2026-12-02).
 set -euo pipefail
 
 LABEL=kr.metros.clipper.watch
@@ -43,8 +45,7 @@ cat > "$PLIST" <<EOF
   </dict>
   <key>RunAtLoad</key><true/>
   <key>StartInterval</key><integer>21600</integer>
-  <key>ProcessType</key><string>Background</string>
-  <key>LowPriorityIO</key><true/>
+  <key>ProcessType</key><string>Standard</string>
   <key>Nice</key><integer>10</integer>
   <key>StandardOutPath</key><string>$LOG_DIR/watch.log</string>
   <key>StandardErrorPath</key><string>$LOG_DIR/watch.log</string>
