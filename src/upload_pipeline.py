@@ -9,6 +9,8 @@ sync: 사라진 영상은 gone으로 알리고, 재생목록 이름이 서버 �
 """
 import json, os, time
 
+import progress
+
 SYNC_EVERY_SECONDS = 6 * 3600
 UNITS_PER_CLIP = 100    # 재생목록 두 곳에 넣기 50 × 2
 
@@ -73,6 +75,7 @@ class UploadRunner:
                 entry = {'vid': self.yt.upload_clip(path, it['title'], it['description']), 'duration': duration,
                          'player': False, 'season': False}
                 self.state.put(job, pa, entry)
+                progress.bump('uploads_today')
                 if self.pause: self.pause()
             if not entry['player']:
                 self.yt.insert_item(player_pids[it['player_id']], entry['vid'], it['player_position'])
@@ -83,6 +86,8 @@ class UploadRunner:
             last = i == len(items) - 1 or not self._room()
             r = self.client.uploaded(job, pa, entry['vid'], entry['duration'], last_in_batch=last)
             self.state.drop(job, pa)
+            progress.game((task.get('game') or {}).get('id'), uploaded=r['uploaded'], planned=r['planned'],
+                          job_status=r.get('job_status'))
             if last: break
         return f"upload:{r['uploaded']}/{r['planned']}" if r else 'stop:quota'
 

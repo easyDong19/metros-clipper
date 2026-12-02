@@ -84,7 +84,10 @@ def wait_online(check=online, sleep=time.sleep, every=CHECK_EVERY, limit=WAIT_LI
     while True:
         if check(): return True
         if waited >= limit: return False
-        if waited == 0: say('[작업기] 연결이 끊겼어요. 돌아오면 이어서 해요')
+        if waited == 0:
+            say('[작업기] 연결이 끊겼어요. 돌아오면 이어서 해요')
+            import progress
+            progress.update(stage='연결 기다리는 중', resume_at=None)
         sleep(every); waited += every
 
 

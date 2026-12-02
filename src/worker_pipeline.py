@@ -16,6 +16,7 @@ import contextlib, glob, io, json, os, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import metros_clipper as m  # noqa: E402
 from clip_worker_client import ConflictError, RejectedError  # noqa: E402
+import progress  # noqa: E402
 import resilience as rz  # noqa: E402
 from record_from_task import record_from_task  # noqa: E402
 from report_from_pas import report_from_pas  # noqa: E402
@@ -189,6 +190,7 @@ def tick(client, analyze=analyze_task, youtube=None, check=rz.online, sleep=time
     끊김은 실패로 치지 않는다. 연결을 기다렸다 잇고, 안 되면 stop으로 멈춰 다음 실행에서 잇는다"""
     task = client.claim(youtube_ready=youtube is not None)['task']
     if task is None: return 'idle'
+    progress.claimed(task)
     if task['kind'] in ('upload', 'takedown'):
         if youtube is None: return f"skip:{task['kind']}"
         return _youtube_task(youtube, task, check=check, sleep=sleep)
@@ -201,13 +203,16 @@ def tick(client, analyze=analyze_task, youtube=None, check=rz.online, sleep=time
     except rz.BotBlocked:
         return 'stop:bot'
     except WorkerStop as e:
-        client.fail(job, 'analyze', e.code); return 'fail'
+        client.fail(job, 'analyze', e.code); progress.game(task['game']['id'], job_status='failed'); return 'fail'
     except ValueError:
         client.fail(job, 'analyze', 'record_mismatch'); return 'fail'
     except Exception as e:  # 예외 메시지에는 경로가 들어갈 수 있어 종류만 보낸다
         client.fail(job, 'analyze', type(e).__name__); return 'fail'
     try:
-        return f"report:{rz.retrying(lambda: client.report(report), check=check, sleep=sleep)['status']}"
+        status = rz.retrying(lambda: client.report(report), check=check, sleep=sleep)['status']
+        planned = sum(c.get('start_s') is not None for c in report.get('clips', []))
+        progress.game(task['game']['id'], job_status=status, planned=planned or None, uploaded=0)
+        return f"report:{status}"
     except rz.Transient:
         return 'stop:offline'
     except ConflictError:
