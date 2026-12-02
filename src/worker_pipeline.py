@@ -15,7 +15,8 @@ import contextlib, glob, io, json, os, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import metros_clipper as m  # noqa: E402
-from clip_worker_client import RejectedError  # noqa: E402
+from clip_worker_client import ConflictError, RejectedError  # noqa: E402
+import resilience as rz  # noqa: E402
 from record_from_task import record_from_task  # noqa: E402
 from report_from_pas import report_from_pas  # noqa: E402
 
@@ -39,11 +40,27 @@ class NoAssociationVideo(WorkerStop):
     code = 'no_association_video'
 
 
+class VideoGone(WorkerStop):
+    code = 'video_unavailable'
+
+
+def _yt(fn):
+    """yt-dlp를 부르는 일을 하고, 실패를 끊김(Transient)·막힘(BotBlocked)·영상 없음(VideoGone)으로 바꾼다"""
+    try: return fn()
+    except subprocess.TimeoutExpired: raise rz.Transient() from None
+    except subprocess.CalledProcessError as e:
+        if 'yt_dlp' not in ' '.join(map(str, e.cmd or [])): raise
+        kind = rz.ytdlp_kind(e)
+        if kind == 'bot': raise rz.BotBlocked() from None
+        if kind == 'gone': raise VideoGone() from None
+        raise rz.Transient() from None
+
+
 def channel_of(video_id):
     """영상의 채널 ID (받지 않고 정보만 읽는다)"""
-    out = subprocess.run([sys.executable, '-m', 'yt_dlp', '--skip-download', '--no-warnings', '--print', 'channel_id',
-                          f'https://www.youtube.com/watch?v={video_id}'], capture_output=True, text=True, timeout=120)
-    if out.returncode != 0: raise WorkerStop('yt-dlp 채널 확인 실패')
+    cmd = [sys.executable, '-m', 'yt_dlp', '--skip-download', '--no-warnings', '--print', 'channel_id',
+           f'https://www.youtube.com/watch?v={video_id}']
+    out = _yt(lambda: subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=True))
     return out.stdout.strip()
 
 
@@ -130,7 +147,7 @@ def analyze_video(video_id, rec):
     cache = os.path.join(out, 'signals.json')
     if os.path.exists(cache): sig = json.load(open(cache))
     else:
-        ana, _ = m.download(f'https://www.youtube.com/watch?v={video_id}', out, need_src=False)
+        ana, _ = _yt(lambda: m.download(f'https://www.youtube.com/watch?v={video_id}', out, need_src=False))
         sig = m.analyze(ana); json.dump(sig, open(cache, 'w'))
         drop_analysis_video(video_id)
     hl, best = run_alignment(sig['rows'], rec, known_sides())
@@ -144,7 +161,7 @@ def cut_clip(task, item, channel_of=channel_of):
     vid = item['source_video_id']
     if item['source_channel'] != 'association' or channel_of(vid) != ASSOCIATION_CHANNEL_ID: raise ChannelNotAllowed(vid)
     out = video_dir(vid); os.makedirs(os.path.join(out, 'clips'), exist_ok=True)
-    _, src = m.download(f'https://www.youtube.com/watch?v={vid}', out, need_src=True)
+    _, src = _yt(lambda: m.download(f'https://www.youtube.com/watch?v={vid}', out, need_src=True))
     path = os.path.join(out, 'clips', f"{task['job_id'][:8]}_pa{item['pa_no']:03d}.mp4")
     if not os.path.exists(path):
         subprocess.run([m.ffmpeg_exe(), '-y', '-loglevel', 'error', '-ss', str(item['start_s']), '-to', str(item['end_s']),
@@ -166,18 +183,23 @@ def analyze_task(task, analyze_video=analyze_video, channel_of=channel_of):
     return report_from_pas(task['job_id'], vid, rec, r['res'], r['cost'], r['freezes'], r['team_row'])
 
 
-def tick(client, analyze=analyze_task, youtube=None):
+def tick(client, analyze=analyze_task, youtube=None, check=rz.online, sleep=time.sleep):
     """한 번 묻고 처리한다. 돌려주는 값: idle · report:<상태> · rejected · fail · upload:<n/m> · takedown:<n>
-    · stop:<이유>(이번 실행을 멈춤) · skip:<종류>"""
+    · stop:<이유>(이번 실행을 멈춤: offline·download·bot·lease·limit·quota 등) · skip:<종류>
+    끊김은 실패로 치지 않는다. 연결을 기다렸다 잇고, 안 되면 stop으로 멈춰 다음 실행에서 잇는다"""
     task = client.claim(youtube_ready=youtube is not None)['task']
     if task is None: return 'idle'
     if task['kind'] in ('upload', 'takedown'):
         if youtube is None: return f"skip:{task['kind']}"
-        return _youtube_task(youtube, task)
+        return _youtube_task(youtube, task, check=check, sleep=sleep)
     if task['kind'] != 'analyze': return f"skip:{task['kind']}"
     job = task['job_id']
     try:
-        report = analyze(task)
+        report = rz.retrying(lambda: analyze(task), check=check, sleep=sleep)
+    except rz.Transient:
+        return rz.stop_reason(check)
+    except rz.BotBlocked:
+        return 'stop:bot'
     except WorkerStop as e:
         client.fail(job, 'analyze', e.code); return 'fail'
     except ValueError:
@@ -185,7 +207,11 @@ def tick(client, analyze=analyze_task, youtube=None):
     except Exception as e:  # 예외 메시지에는 경로가 들어갈 수 있어 종류만 보낸다
         client.fail(job, 'analyze', type(e).__name__); return 'fail'
     try:
-        return f"report:{client.report(report)['status']}"
+        return f"report:{rz.retrying(lambda: client.report(report), check=check, sleep=sleep)['status']}"
+    except rz.Transient:
+        return 'stop:offline'
+    except ConflictError:
+        return 'stop:lease'  # 오래 끊겨 임대가 끝났다. 다음 실행에서 다시 받으면 신호 캐시로 금방 끝난다
     except RejectedError as e:
         print(f'[작업] 서버 검사에 걸림: {e.reasons}', flush=True); return 'rejected'
 
@@ -193,30 +219,40 @@ def tick(client, analyze=analyze_task, youtube=None):
 MAX_TASKS_PER_RUN = 20
 
 
-def _youtube_task(youtube, task):
-    """업로드·내리기 중 오류는 작업을 실패로 바꾸지 않는다. 이번 실행을 멈추고, 임대가 끝난 뒤 다시 실행하면 잇는다"""
+def _youtube_task(youtube, task, check=rz.online, sleep=time.sleep):
+    """업로드·내리기 중 오류는 작업을 실패로 바꾸지 않는다. 끊김이면 연결을 기다렸다 잇고(이미 올린 클립은 다시 올리지 않는다),
+    한도·막힘·그 밖의 오류면 이번 실행을 멈춘다. 다음 실행에서 잇는다"""
     from quota import QuotaExceeded
-    try:
-        if task['kind'] != 'upload': return youtube.takedown(task)
-        r = youtube.upload(task)
-        done = r.startswith('upload:') and len(set(r[7:].split('/'))) == 1
-        if done: release_media(task)  # 이 작업의 클립을 모두 올렸으면 원본은 더 쓰지 않는다
-        return r
-    except QuotaExceeded:
-        return 'stop:quota'
-    except Exception as e:
-        return f'stop:{task["kind"]} {type(e).__name__}'
+    for i in range(rz.RETRIES):
+        try:
+            if task['kind'] != 'upload': return youtube.takedown(task)
+            r = youtube.upload(task)
+            done = r.startswith('upload:') and len(set(r[7:].split('/'))) == 1
+            if done: release_media(task)  # 이 작업의 클립을 모두 올렸으면 원본은 더 쓰지 않는다
+            return r
+        except QuotaExceeded:
+            return 'stop:quota'
+        except VideoGone:
+            return f'stop:{task["kind"]} VideoGone'
+        except Exception as e:
+            kind = rz.classify_upload_error(e)
+            if kind in ('limit', 'bot'): return f'stop:{kind}'
+            if kind != 'transient': return f'stop:{task["kind"]} {type(e).__name__}'
+            if i == rz.RETRIES - 1: return rz.stop_reason(check)
+            sleep(rz.CHECK_EVERY)
+            if not rz.wait_online(check, sleep): return 'stop:offline'
 
 
-def run_all(client, analyze=analyze_task, max_tasks=MAX_TASKS_PER_RUN, youtube=None):
+def run_all(client, analyze=analyze_task, max_tasks=MAX_TASKS_PER_RUN, youtube=None, pause=None):
     """단발 실행: 작업이 없을 때(idle)까지 차례로 처리하고 결과 목록을 돌려준다.
-    stop·skip이 나오면 같은 작업을 계속 받지 않게 멈춘다"""
+    stop·skip이 나오면 같은 작업을 계속 받지 않게 멈춘다. pause가 있으면 분석 하나 뒤에 쉰다(영상 받기 간격)"""
     results = []
     while len(results) < max_tasks:
         r = tick(client, analyze, youtube)
         if r == 'idle': break
         results.append(r)
         if r.startswith(('skip:', 'stop:')): break
+        if pause and r.startswith(('report:', 'fail', 'rejected')): pause()
     return results
 
 

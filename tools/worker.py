@@ -19,6 +19,7 @@ import argparse, datetime as dt, fcntl, os, re, stat, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'src'))
 from clip_worker_client import AuthError, ContractError, WorkerClient, WorkerError  # noqa: E402
+import resilience as rz  # noqa: E402
 import watch  # noqa: E402
 import worker_pipeline as wp  # noqa: E402
 
@@ -58,7 +59,10 @@ def watch_summary(results):
     fails = sum(r in ('fail', 'rejected') for r in results)
     parts = []
     if ups: parts.append(f"클립을 올렸어요 {', '.join(ups)}")
-    if 'stop:quota' in results: parts.append('오늘 한도라 다음 확인 때 이어서 올려요')
+    if 'stop:quota' in results or 'stop:limit' in results: parts.append('오늘 한도라 다음 확인 때 이어서 올려요')
+    if 'stop:bot' in results: parts.append('유튜브가 요청을 잠시 막아서 24시간 쉬고 이어서 해요')
+    if 'stop:download' in results:
+        parts.append('영상을 받지 못해 다음 확인 때 다시 해요. 계속되면 yt-dlp를 업데이트해 주세요')
     reviews = results.count('report:review')
     if reviews: parts.append(f'확인이 필요한 경기 {reviews}개: 사이트 경기 관리에서 올릴지 골라 주세요')
     if fails: parts.append(f'작업 {fails}개가 실패했어요. 사이트 경기 관리에서 확인해 주세요')
@@ -75,7 +79,7 @@ def youtube_runner(env, client, client_secret):
     state = os.path.join(ROOT, 'state')
     yt = YouTube(build_service(creds), QuotaLedger(os.path.join(state, 'quota.json')))
     return UploadRunner(client, yt, wp.cut_clip, UploadState(os.path.join(state, 'uploads.json')),
-                        sync_state_path=os.path.join(state, 'sync.json'))
+                        sync_state_path=os.path.join(state, 'sync.json'), pause=lambda: rz.pause(rz.UPLOAD_PAUSE))
 
 
 def main():
@@ -104,6 +108,7 @@ def main():
     if a.watch:
         print(f'[작업기] 확인 {dt.datetime.now():%Y-%m-%d %H:%M}', flush=True)
         if watch.battery_low(): return print('[작업기] 배터리가 20% 미만이라 다음 확인 때 해요', flush=True)
+        if not rz.online(): return print('[작업기] 인터넷에 닿지 않아 다음 확인 때 해요', flush=True)
     lock = take_lock(os.path.join(ROOT, 'state', 'worker.lock'))  # 끝날 때까지 쥐고 있는다
     if lock is None: return print('[작업기] 다른 작업기가 실행 중이에요. 끝나면 다시 실행해 주세요', flush=True)
     if a.watch: watch.keep_awake()
@@ -120,8 +125,14 @@ def main():
         if a.game:
             made = wp.request_game(client, a.game, squad=a.squad, assume_yes=a.yes)
             if made not in ('requested', 'in_progress'): return
-        results = wp.run_all(client, youtube=runner)
-        if runner is not None:
+        cooldown = rz.Cooldown(os.path.join(ROOT, 'state', 'cooldown.json'))
+        if cooldown.active():
+            until = cooldown.until().astimezone().strftime('%m-%d %H:%M')
+            print(f'[작업기] 유튜브가 막아서 {until}까지 쉬어요 (state/cooldown.json을 지우면 바로 해요)', flush=True)
+            return
+        results = wp.run_all(client, youtube=runner, pause=lambda: rz.pause(rz.DOWNLOAD_PAUSE))
+        if 'stop:bot' in results: cooldown.start()
+        if runner is not None and 'stop:bot' not in results:
             changed = any(r.startswith(('upload:', 'takedown:')) for r in results)
             try: results.append(runner.sync(force=changed))
             except Exception as e: results.append(f'stop:sync {type(e).__name__}')  # 맞추기는 다음 실행 때 다시 한다

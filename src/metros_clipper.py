@@ -48,15 +48,25 @@ def sh(cmd):
     print('$', ' '.join(cmd)); subprocess.run(cmd, check=True)
 
 
+# 천천히 받기: 요청 사이 1초, 속도 8MB/s 상한 (협회 채널 영상만 받는다, 우회 옵션은 쓰지 않는다)
+YTDL_POLITE = ['--sleep-requests', '1', '--limit-rate', '8M']
+YTDL_STOP = ('not a bot', '429', 'too many requests', 'video unavailable', 'video is unavailable', 'private video', 'has been removed')
+
+
 def ytdl(args, tries=3):
     """yt-dlp 실행. YouTube가 가끔 403을 줘서(풀지 못한 n 챌린지 URL 등) 몇 번 다시 시도한다.
+    봇 확인·요청 과다·영상 없음은 다시 두드리지 않고 바로 오류를 낸다(stderr를 붙여 부른 쪽이 분류).
     n 챌린지는 deno + yt-dlp-ejs 패키지가 있어야 풀린다(requirements.txt)"""
     import time
+    cmd = [sys.executable, '-m', 'yt_dlp'] + YTDL_POLITE + args
     for i in range(tries):
-        try: return sh([sys.executable, '-m', 'yt_dlp'] + args)
-        except subprocess.CalledProcessError:
-            if i == tries - 1: raise
-            print(f'yt-dlp 실패 -> {10 * (i + 1)}초 후 재시도'); time.sleep(10 * (i + 1))
+        print('$', ' '.join(cmd))
+        r = subprocess.run(cmd, stderr=subprocess.PIPE, text=True)
+        if r.stderr: sys.stderr.write(r.stderr)
+        if r.returncode == 0: return r
+        if i == tries - 1 or any(s in (r.stderr or '').lower() for s in YTDL_STOP):
+            raise subprocess.CalledProcessError(r.returncode, cmd, stderr=r.stderr)
+        print(f'yt-dlp 실패 -> {10 * (i + 1)}초 후 재시도'); time.sleep(10 * (i + 1))
 
 
 def ffmpeg_exe():
