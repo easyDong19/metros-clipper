@@ -15,7 +15,7 @@ import contextlib, glob, io, json, os, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import metros_clipper as m  # noqa: E402
-from clip_worker_client import ConflictError, RejectedError  # noqa: E402
+from clip_worker_client import ConflictError, RejectedError, WorkerError  # noqa: E402
 import progress  # noqa: E402
 import resilience as rz  # noqa: E402
 from record_from_task import record_from_task  # noqa: E402
@@ -242,7 +242,9 @@ def _youtube_task(youtube, task, check=rz.online, sleep=time.sleep):
         except Exception as e:
             kind = rz.classify_upload_error(e)
             if kind in ('limit', 'bot'): return f'stop:{kind}'
-            if kind != 'transient': return f'stop:{task["kind"]} {type(e).__name__}'
+            if kind != 'transient':
+                if isinstance(e, WorkerError): print(f'[작업기] {e}', flush=True)  # 사이트가 준 까닭(토큰은 없다)
+                return f'stop:{task["kind"]} {type(e).__name__}'
             if i == rz.RETRIES - 1: return rz.stop_reason(check)
             sleep(rz.CHECK_EVERY)
             if not rz.wait_online(check, sleep): return 'stop:offline'

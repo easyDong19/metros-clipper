@@ -12,6 +12,7 @@ from quota import QuotaExceeded, QuotaLedger  # noqa: E402
 from youtube_client import YouTube, set_env_value  # noqa: E402
 from upload_pipeline import UploadRunner, UploadState  # noqa: E402
 import worker_pipeline as wp  # noqa: E402
+from clip_worker_client import ConflictError  # noqa: E402
 
 
 # --- 가짜 YouTube Data API (service.videos().insert(...).execute() 모양) ----------------------
@@ -204,6 +205,97 @@ class Upload(unittest.TestCase):
             self.assertEqual(r2.upload(task), 'upload:1/3')
             self.assertEqual(svc.count('videos.insert'), 1)                           # 다시 올리지 않는다
             self.assertEqual([c[0] for c in site2.calls], ['uploaded'])
+
+    def test_retry_after_drop_does_not_reupload_sent_clips(self):
+        """올리다 끊겨 같은 작업을 다시 부르면, 이미 사이트에 알린 타석은 건너뛴다(12/2 3/7 경기 1번 타석이 두 번 올라감)"""
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = FakeService()
+
+            class DropSite(Site):
+                def uploaded(self, job_id, pa_no, *a, **kw):
+                    r = super().uploaded(job_id, pa_no, *a, **kw)
+                    if pa_no == 2: svc.fail_on['videos.insert'] = ConnectionResetError()
+                    return r
+            r, _, site = runner(tmp, svc=svc, site=DropSite())
+            task = upload_task(season_pid='PLseasonexist0')
+            with self.assertRaises(ConnectionResetError): r.upload(task)
+            svc.fail_on.clear()
+            self.assertEqual(r.upload(task), 'upload:3/3')
+            self.assertEqual(svc.count('videos.insert'), 4)                           # 3번째 타석 실패 1 + 성공 1, 1·2는 한 번씩
+            self.assertEqual([c[1] for c in site.calls if c[0] == 'uploaded'], [1, 2, 3])
+
+    def test_retry_with_everything_sent_returns_last_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, svc, site = runner(tmp)
+            task = upload_task(season_pid='PLseasonexist0')
+            self.assertEqual(r.upload(task), 'upload:3/3')
+            self.assertEqual(r.upload(task), 'upload:3/3')
+            self.assertEqual(svc.count('videos.insert'), 3)
+
+    def leftover(self, tmp, svc, vid='VidDup00001'):
+        """지난 실행이 남긴 1번 타석 기록: 영상은 올렸고 두 재생목록에 넣었지만 사이트에 알리지 못했다"""
+        svc.vids.add(vid)
+        svc.items['PLp1existing00'] = [('itemDupP', vid), ('itemKeepP', 'VidKeep0001')]
+        svc.items['PLseasonexist0'] = [('itemDupS', vid)]
+        UploadState(os.path.join(tmp, 'uploads.json')).put('job-1', 1, {'vid': vid, 'duration': 61, 'player': True, 'season': True})
+
+    def settle_site(self, answer):
+        class S(Site):
+            def uploaded(self, job_id, pa_no, youtube_video_id, *a, **kw):
+                if pa_no == 1:
+                    self.calls.append(('probe', pa_no, youtube_video_id))
+                    if answer: raise ConflictError(f'clip-worker uploaded HTTP 409 {answer}')
+                    return {'job_status': 'uploading', 'uploaded': 1, 'planned': 3}
+                return super().uploaded(job_id, pa_no, youtube_video_id, *a, **kw)
+        site = S()
+        site.sync_state = {'clips': [], 'playlists': {'players': [{'playlist_id': 'PLp1existing00'}],
+                                                      'seasons': [{'playlist_id': 'PLseasonexist0'}]}}
+        return site
+
+    def test_leftover_duplicate_is_removed_from_playlists_and_channel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = FakeService(); self.leftover(tmp, svc)
+            r, _, site = runner(tmp, svc=svc, site=self.settle_site('이 타석은 다른 영상으로 이미 올렸어요'))
+            task = upload_task(season_pid='PLseasonexist0'); task['items'] = task['items'][1:]
+            self.assertEqual(r.upload(task), 'upload:3/3')
+            self.assertNotIn('VidDup00001', svc.vids)
+            self.assertEqual([v for _, v in svc.items['PLp1existing00']][-1:], ['VidKeep0001'])
+            self.assertNotIn('VidDup00001', [v for lst in svc.items.values() for _, v in lst])
+            self.assertIsNone(UploadState(os.path.join(tmp, 'uploads.json')).get('job-1', 1))
+            self.assertEqual([c[1] for c in site.calls if c[0] == 'uploaded'], [2, 3])
+
+    def test_leftover_the_site_already_has_is_only_forgotten(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = FakeService(); self.leftover(tmp, svc)
+            r, _, site = runner(tmp, svc=svc, site=self.settle_site(None))
+            task = upload_task(season_pid='PLseasonexist0'); task['items'] = task['items'][1:]
+            r.upload(task)
+            self.assertIn('VidDup00001', svc.vids)
+            self.assertEqual(svc.count('videos.delete'), 0)
+            self.assertIsNone(UploadState(os.path.join(tmp, 'uploads.json')).get('job-1', 1))
+
+    def test_leftover_refused_for_another_reason_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = FakeService(); self.leftover(tmp, svc)
+            r, _, site = runner(tmp, svc=svc, site=self.settle_site('올릴 수 있는 타석이 아니에요'))
+            task = upload_task(season_pid='PLseasonexist0'); task['items'] = task['items'][1:]
+            r.upload(task)
+            self.assertIn('VidDup00001', svc.vids)
+            self.assertEqual(svc.count('videos.delete'), 0)
+            self.assertIsNotNone(UploadState(os.path.join(tmp, 'uploads.json')).get('job-1', 1))
+
+    def test_settle_all_at_run_start_handles_finished_jobs(self):
+        """작업이 이미 끝나 다시 받지 않는 경기의 중복도 실행 시작 때 지운다. 재생목록에 다 넣지 못한 기록은 이어 올리기 몫"""
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = FakeService(); self.leftover(tmp, svc)
+            st = UploadState(os.path.join(tmp, 'uploads.json'))
+            st.put('job-1', 7, {'vid': 'VidHalf0001', 'duration': 50, 'player': True, 'season': False})
+            r, _, site = runner(tmp, svc=svc, site=self.settle_site('이 타석은 다른 영상으로 이미 올렸어요'))
+            r.settle_all()
+            self.assertNotIn('VidDup00001', svc.vids)
+            self.assertIsNone(st.get('job-1', 1))
+            self.assertIsNotNone(st.get('job-1', 7))
+            self.assertEqual([c[1] for c in site.calls if c[0] in ('probe', 'uploaded')], [1])
 
     def test_takedown_deletes_playlist_items_then_video(self):
         with tempfile.TemporaryDirectory() as tmp:
