@@ -1,6 +1,7 @@
 """작업기 진행 상태 (state/status.json) — 상태 창(tools/status_window.py)이 읽는다.
 
 작업기가 단계마다 적는다: 지금 하는 일(stage·detail), 오늘 올린 수, 경기별 작업 상태.
+실행이 끝나면 왜 끝났는지(stop: code·detail)를 적는다. 상태 창이 "쉬는 중"과 "멈춤"을 가르고 이유를 보여 준다.
 configure()를 부르지 않으면 아무것도 적지 않는다(테스트·단발 함수 호출).
 """
 import datetime as dt, json, math, os, time
@@ -75,6 +76,68 @@ def game(game_id, **fields):
 
 def stage(name, detail=None, **extra):
     update(stage=name, detail=detail, **extra)
+
+
+# 실행이 끝난 까닭 → (상태 창 문구, 사람이 봐야 하나). 봐야 하는 것은 다음 확인 때 저절로 풀리지 않을 수 있는 것
+STOPS = {
+    'done': ('남은 작업 없음', False),
+    'more': ('이번 몫을 다 함', False),
+    'limit': ('유튜브 하루 한도', False),
+    'quota': ('작업기 하루 상한', False),
+    'bot': ('유튜브가 요청을 막음', False),
+    'offline': ('인터넷 끊김', False),
+    'lease': ('오래 끊겨 분석을 놓침', False),
+    'battery': ('배터리 20% 미만', False),
+    'interrupted': ('직접 멈춤', False),
+    'download': ('영상 받기 실패', True),
+    'login': ('유튜브 로그인 필요', True),
+    'gone': ('협회 영상이 사라짐', True),
+    'auth': ('토큰이나 버전이 안 맞음', True),
+    'site': ('사이트 오류', True),
+    'sync': ('재생목록 맞추기 실패', True),
+    'error': ('오류', True),
+}
+# 유튜브가 한도 오류에 붙여 주는 이유 → 어느 한도인지
+LIMITS = {'uploadLimitExceeded': '유튜브 채널 업로드 한도', 'quotaExceeded': '유튜브 API 하루 할당량',
+          'dailyLimitExceeded': '유튜브 API 하루 할당량'}
+PLAIN_STOPS = ('limit', 'quota', 'bot', 'download', 'offline', 'lease')
+
+
+def stop_from_results(results, note=None, full=False):
+    """실행 결과 목록 → 끝난 까닭 {'code', 'detail'?}. 먼저 나온 stop이 이긴다. full은 한 번에 처리하는 작업 수를 채웠다는 뜻"""
+    def why(code, detail=None): return {'code': code, 'detail': detail} if detail else {'code': code}
+    for r in results:
+        if r.startswith('skip:'):
+            return why('login') if r[5:] in ('upload', 'takedown') else why('error', r)
+        if not r.startswith('stop:') or r.startswith('stop:sync'): continue
+        what = r[5:]
+        if what == 'limit': return why('limit', note)
+        if what in PLAIN_STOPS: return why(what)
+        name = what.split(' ', 1)[-1]
+        return why('gone') if name == 'VideoGone' else why('error', name)
+    for r in results:
+        if r.startswith('stop:sync'): return why('sync', r[9:].strip() or None)
+    return why('more' if full else 'done')
+
+
+def stop_label(stop):
+    """끝난 까닭 → 상태 창 문구. 없으면 None"""
+    if not stop: return None
+    code, detail = stop.get('code'), stop.get('detail')
+    if code == 'limit': return LIMITS.get(detail, STOPS['limit'][0])
+    text = STOPS.get(code, (code, True))[0]
+    return f'{text} · {detail}' if detail else text
+
+
+def needs_look(stop):
+    """사람이 봐야 하는 멈춤인가(모르는 값도 봐야 한다)"""
+    return bool(stop) and STOPS.get(stop.get('code'), (None, True))[1]
+
+
+def finish(code, detail=None):
+    """실행이 끝났다: 끝난 시각과 까닭을 적는다"""
+    update(finished_at=time.time(), stage='끝', detail=None, current_game=None, resume_at=None,
+           stop={'code': code, 'detail': detail} if detail else {'code': code})
 
 
 def bump(key, by=1):
