@@ -2,8 +2,8 @@
 
 - 로그인: secrets/client_secret.json(데스크톱 OAuth 클라이언트)으로 브라우저 동의를 받고, 갱신 토큰을 .env의
   YOUTUBE_REFRESH_TOKEN에 쓴다(권한 600, 계획 D1). 토큰을 출력하지 않는다.
-- OAuth 앱이 '테스트' 상태라 갱신 토큰은 7일마다 만료된다. 만료되면 credentials()가 None을 돌려주고
-  작업기는 `python tools/worker.py --login`을 다시 하라고 알린다.
+- OAuth 앱은 '프로덕션'(확인되지 않은 앱)이라 갱신 토큰에 7일 만료가 없다. 6개월 안 쓰거나 구글 계정에서 권한을 지우면 끊긴다.
+  끊기면 credentials()가 None을 돌려주고 작업기는 `python tools/worker.py --login`을 다시 하라고 알린다.
 - 클립은 반드시 일부공개(unlisted)로 올린다. privacyStatus를 빠뜨리면 기본이 공개(public)다.
 - 요청마다 할당량 장부(quota.QuotaLedger)에 적는다. 넘을 것 같으면 요청 전에 멈춘다.
 """
@@ -45,7 +45,7 @@ def login(client_secret_path, env_path):
 
 
 def credentials(refresh_token, client_secret_path):
-    """갱신 토큰으로 접근 토큰을 받는다. 토큰이 없거나 만료(7일)됐으면 None"""
+    """갱신 토큰으로 접근 토큰을 받는다. 토큰이 없거나 끊겼으면 None"""
     if not refresh_token or not os.path.exists(client_secret_path): return None
     import json
     from google.auth.exceptions import RefreshError
