@@ -100,5 +100,9 @@ class WorkerClient:
         """owner가 동의한 경기의 작업 만들기. 사이트 버튼과 같은 검사를 거친다 (ADR-0055)"""
         return self._call('request', game_id=game_id)
 
+    def pending(self, since):
+        """그날 이후 끝났는데 클립도 작업도 없는 우리 조 리그 경기 (사이트 ADR-0057)"""
+        return self._call('pending', since=since)
+
     def fail(self, job_id, stage, message):
         return self._call('fail', job_id=job_id, stage=stage, message=message[:500])

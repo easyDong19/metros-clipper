@@ -1,0 +1,59 @@
+#!/bin/bash
+# 작업기 확인 모드를 launchd에 등록한다 (사이트 ADR-0057).
+#   bash tools/watch_install.sh            # 등록: 로그인 때와 6시간마다 worker.py --watch
+#   bash tools/watch_install.sh uninstall  # 해제
+# 기록: ~/Library/Logs/metros-clipper/watch.log
+set -euo pipefail
+
+LABEL=kr.metros.clipper.watch
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+LOG_DIR="$HOME/Library/Logs/metros-clipper"
+PYTHON="${PYTHON:-$ROOT/.venv/bin/python}"
+DOMAIN="gui/$(id -u)"
+
+if [[ "${1:-}" == "uninstall" ]]; then
+  launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+  rm -f "$PLIST"
+  echo "확인 모드를 해제했어요."
+  exit 0
+fi
+
+[[ -x "$PYTHON" ]] || { echo "파이썬이 없어요: $PYTHON (PYTHON=경로 로 바꿀 수 있어요)"; exit 1; }
+[[ -f "$ROOT/.env" ]] || { echo ".env가 없어요. README의 처음 한 번 단계를 먼저 해 주세요."; exit 1; }
+mkdir -p "$LOG_DIR" "$(dirname "$PLIST")"
+
+cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$PYTHON</string>
+    <string>$ROOT/tools/worker.py</string>
+    <string>--watch</string>
+  </array>
+  <key>WorkingDirectory</key><string>$ROOT</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>PYTHONUNBUFFERED</key><string>1</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>21600</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+  <key>Nice</key><integer>10</integer>
+  <key>StandardOutPath</key><string>$LOG_DIR/watch.log</string>
+  <key>StandardErrorPath</key><string>$LOG_DIR/watch.log</string>
+</dict>
+</plist>
+EOF
+plutil -lint "$PLIST" >/dev/null
+
+launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+launchctl bootstrap "$DOMAIN" "$PLIST"
+echo "확인 모드를 등록했어요. 지금 한 번 확인하고, 이후 6시간마다 확인해요."
+echo "기록: $LOG_DIR/watch.log"
