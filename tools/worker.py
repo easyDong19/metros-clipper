@@ -145,18 +145,20 @@ def main():
 
     if not env.get('CLIP_WORKER_URL') or not env.get('CLIP_WORKER_TOKEN'):
         sys.exit('.env에 CLIP_WORKER_URL과 CLIP_WORKER_TOKEN을 넣어 주세요. (.env.example 참고)')
-    if a.watch:
-        print(f'[작업기] 확인 {dt.datetime.now():%Y-%m-%d %H:%M}', flush=True)
-        if watch.battery_low(): return print('[작업기] 배터리가 20% 미만이라 다음 확인 때 해요', flush=True)
-        if not rz.online(): return print('[작업기] 인터넷에 닿지 않아 다음 확인 때 해요', flush=True)
+    if a.watch: print(f'[작업기] 확인 {dt.datetime.now():%Y-%m-%d %H:%M}', flush=True)
     lock = take_lock(os.path.join(ROOT, 'state', 'worker.lock'))  # 끝날 때까지 쥐고 있는다
     if lock is None: return print('[작업기] 다른 작업기가 실행 중이에요. 끝나면 다시 실행해 주세요', flush=True)
-    if a.watch: watch.keep_awake()
     progress.configure(os.path.join(ROOT, 'state', 'status.json'))
     started = time.time()
-    progress.update(pid=os.getpid(), started_at=started, finished_at=None, stage='시작', detail=None, resume_at=None,
-                    current_game=None, next_check=started + WATCH_EVERY if a.watch else None)
-    if a.watch: progress.listen(once(open_status_window))
+    progress.update(pid=os.getpid(), started_at=started, finished_at=None, stop=None, stop_note=None, stage='시작',
+                    detail=None, resume_at=None, current_game=None, next_check=started + WATCH_EVERY if a.watch else None)
+    if a.watch:   # 건너뛴 까닭도 상태 창에 남긴다
+        if watch.battery_low():
+            progress.finish('battery'); return print('[작업기] 배터리가 20% 미만이라 다음 확인 때 해요', flush=True)
+        if not rz.online():
+            progress.finish('offline'); return print('[작업기] 인터넷에 닿지 않아 다음 확인 때 해요', flush=True)
+        watch.keep_awake()
+        progress.listen(once(open_status_window))
     client = WorkerClient(env['CLIP_WORKER_URL'], env['CLIP_WORKER_TOKEN'])
     runner = youtube_runner(env, client, client_secret)
     if runner is None:
@@ -175,28 +177,34 @@ def main():
         except WorkerError: pass  # 목록 맞추기는 다음 실행 때
         if a.game:
             made = wp.request_game(client, a.game, squad=a.squad, assume_yes=a.yes)
-            if made not in ('requested', 'in_progress'): return
+            if made not in ('requested', 'in_progress'): return progress.finish('done')
         cooldown = rz.Cooldown(os.path.join(ROOT, 'state', 'cooldown.json'))
         if cooldown.active():
             until = cooldown.until().astimezone().strftime('%m-%d %H:%M')
             print(f'[작업기] 유튜브가 막아서 {until}까지 쉬어요 (state/cooldown.json을 지우면 바로 해요)', flush=True)
-            progress.update(stage='유튜브가 막아서 쉬는 중', detail=f'{until}까지', finished_at=time.time())
-            return
+            return progress.finish('bot', f'{until}까지')
         if runner is not None:
             try: runner.settle_all()   # 지난 실행이 남긴 올린 영상 기록(중복이면 지운다)
             except Exception as e: print(f'[작업기] 남은 기록 정리는 다음 실행 때: {type(e).__name__}', flush=True)
         results = wp.run_all(client, youtube=runner, pause=lambda: rest(rz.DOWNLOAD_PAUSE, '쉬는 중'))
+        full = len(results) >= wp.MAX_TASKS_PER_RUN
         if 'stop:bot' in results: cooldown.start()
         if runner is not None and 'stop:bot' not in results:
             changed = any(r.startswith(('upload:', 'takedown:')) for r in results)
             try: results.append(runner.sync(force=changed))
             except Exception as e: results.append(f'stop:sync {type(e).__name__}')  # 맞추기는 다음 실행 때 다시 한다
     except (AuthError, ContractError) as e:
+        progress.finish('auth')
         if a.watch: notify('작업기를 확인해 주세요: 토큰이나 버전이 맞지 않아요')
         sys.exit(f'[작업기] {e}')
     except WorkerError as e:
+        progress.finish('site')
         sys.exit(f'[작업기] {e} · 잠시 뒤 다시 실행해 주세요')
-    progress.update(finished_at=time.time(), stage='끝', detail=None, current_game=None, resume_at=None)
+    except KeyboardInterrupt:
+        progress.finish('interrupted'); raise
+    except Exception as e:  # 예상 못 한 오류도 상태 창에 남긴다(메시지에는 경로가 들어갈 수 있어 종류만)
+        progress.finish('error', type(e).__name__); raise
+    progress.finish(**progress.stop_from_results(results, note=progress.load().get('stop_note'), full=full))
     freed = wp.sweep_media()
     if freed: results.append(f'clean:{freed / 1e9:.1f}GB')
     shown = [r for r in results if r != 'sync:skip']

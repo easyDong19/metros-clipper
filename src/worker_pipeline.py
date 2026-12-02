@@ -241,6 +241,7 @@ def _youtube_task(youtube, task, check=rz.online, sleep=time.sleep):
             return f'stop:{task["kind"]} VideoGone'
         except Exception as e:
             kind = rz.classify_upload_error(e)
+            if kind == 'limit': progress.update(stop_note=rz.http_reason(e)[1] or None)  # 어느 한도인지(상태 창)
             if kind in ('limit', 'bot'): return f'stop:{kind}'
             if kind != 'transient':
                 if isinstance(e, WorkerError): print(f'[작업기] {e}', flush=True)  # 사이트가 준 까닭(토큰은 없다)
