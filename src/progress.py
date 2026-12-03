@@ -1,12 +1,13 @@
 """작업기 진행 상태 (state/status.json) — 상태 창(tools/status_window.py)이 읽는다.
 
-작업기가 단계마다 적는다: 지금 하는 일(stage·detail), 오늘 올린 수, 경기별 작업 상태.
+작업기가 단계마다 적는다: 지금 하는 일(stage·detail), 그 안에서 얼마나 왔는지(step), 오늘 올린 수, 경기별 작업 상태.
 실행이 끝나면 왜 끝났는지(stop: code·detail)를 적는다. 상태 창이 "쉬는 중"과 "멈춤"을 가르고 이유를 보여 준다.
 configure()를 부르지 않으면 아무것도 적지 않는다(테스트·단발 함수 호출).
 """
 import datetime as dt, json, math, os, time
 
 _path = None
+_step = None        # 마지막으로 적은 step(같은 값이면 파일을 다시 쓰지 않는다)
 AVG_CLIPS = 28        # 분석 전 경기의 클립 수 추정(7/4 경기 28개)
 DAILY = 90
 KST = dt.timezone(dt.timedelta(hours=9))
@@ -21,8 +22,8 @@ STAGE = {'analyze': '분석 중', 'upload': '올리는 중', 'takedown': '내리
 
 
 def configure(path):
-    global _path
-    _path = path
+    global _path, _step
+    _path, _step = path, None
 
 
 def listen(fn):
@@ -34,7 +35,7 @@ def claimed(task):
     """작업을 받았다: 경기 정보와 단계를 적고 듣는 쪽에 알린다"""
     desc = from_task(task)
     update(stage=STAGE.get(task.get('kind'), task.get('kind')), detail=desc,
-           current_game=(task.get('game') or {}).get('id'), resume_at=None)
+           current_game=(task.get('game') or {}).get('id'), resume_at=None, step=None)
     for fn in _listeners: fn()
 
 
@@ -55,7 +56,9 @@ def _save(data):
 
 def update(**fields):
     """지금 상태를 고친다. 값이 None이면 그 칸을 지운다"""
+    global _step
     if not _path: return
+    if 'step' in fields: _step = fields['step']
     data = load()
     for k, v in fields.items():
         if v is None: data.pop(k, None)
@@ -76,6 +79,18 @@ def game(game_id, **fields):
 
 def stage(name, detail=None, **extra):
     update(stage=name, detail=detail, **extra)
+
+
+def step(label, frac=None, folder=None):
+    """단계 안에서 얼마나 왔나(상태 창의 진행 막대). frac은 0~1, folder는 영상을 받고 있는 작업 폴더 이름(전체 크기를 몰라 받은 크기만 보인다).
+    label이 None이면 지운다. 퍼센트가 바뀔 때만 파일을 쓴다(분석은 0.5초 장면마다 부른다)"""
+    if not _path: return
+    new = None
+    if label:
+        new = {'label': label}
+        if frac is not None: new['frac'] = round(min(1.0, max(0.0, frac)), 2)
+        if folder: new['folder'] = folder
+    if new != _step: update(step=new)
 
 
 # 실행이 끝난 까닭 → (상태 창 문구, 사람이 봐야 하나). 봐야 하는 것은 다음 확인 때 저절로 풀리지 않을 수 있는 것
@@ -136,7 +151,7 @@ def needs_look(stop):
 
 def finish(code, detail=None):
     """실행이 끝났다: 끝난 시각과 까닭을 적는다"""
-    update(finished_at=time.time(), stage='끝', detail=None, current_game=None, resume_at=None,
+    update(finished_at=time.time(), stage='끝', detail=None, current_game=None, resume_at=None, step=None,
            stop={'code': code, 'detail': detail} if detail else {'code': code})
 
 

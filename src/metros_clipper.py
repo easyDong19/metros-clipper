@@ -118,13 +118,14 @@ def cluster(vals, tol=4):
     return [(float(np.median(g)), len(g)) for g in groups]
 
 
-def calibrate_scoreboard(path, nsamp=400):
+def calibrate_scoreboard(path, nsamp=400, tick=None):
     cap = cv2.VideoCapture(path); n = int(cap.get(7)); W = int(cap.get(3)); H = int(cap.get(4))
     region = (0, 0, W, int(H * 0.2))
     pts = []
-    for q in np.linspace(0.02, 0.98, nsamp):
+    for k, q in enumerate(np.linspace(0.02, 0.98, nsamp)):
         cap.set(1, int(n * q)); ok, f = cap.read()
         if ok: pts += blobs(f, region)
+        if tick: tick(k / nsamp)
     G = [p for p in pts if p[2] == 'G']; Y = [p for p in pts if p[2] == 'Y']; R = [p for p in pts if p[2] == 'R']
     # B 램프 = 초록, S 램프 = 노랑. 같은 행의 y 중앙값
     by = float(np.median([p[1] for p in G])); sy = float(np.median([p[1] for p in Y]))
@@ -151,9 +152,10 @@ def lit(f, x, y):
     return int(p.max() - p.min() > 100)
 
 
-def extract_scoreboard(path, pos):
+def extract_scoreboard(path, pos, tick=None):
     """0.5초마다: 램프 상태 + 영상 건강 신호(fd: 화면 변화량, td: 경기시계 영역 변화량)"""
     cap = cv2.VideoCapture(path); fps = cap.get(5) or 30; step = max(1, int(round(fps * STEP)))
+    total = cap.get(7) or 0
     H = int(cap.get(4)); dx = pos['top'][0]
     rows, i, pg, pt = [], 0, None, None
     while cap.grab():
@@ -168,6 +170,7 @@ def extract_scoreboard(path, pos):
                              fd=round(float(np.abs(g - pg).mean()), 2) if pg is not None else -1,
                              td=round(float(np.abs(tm - pt).mean()), 2) if pt is not None and tm.shape == pt.shape else -1))
             pg, pt = g, tm
+            if tick and total: tick(min(1.0, i / total))
         i += 1
     return rows
 
@@ -181,7 +184,7 @@ def pitch_times(rows):
     return out
 
 
-def calibrate_batter(path, rows, model, nmax=160):
+def calibrate_batter(path, rows, model, nmax=160, tick=None):
     """포수/주심(가장 아래쪽의 넓은 박스) = 홈플레이트 기준. 그 좌우의 '서 있는 사람' 발끝 분포로 배터박스를 잡는다."""
     cap = cv2.VideoCapture(path); W = int(cap.get(3)); H = int(cap.get(4))
     ps = pitch_times(rows)
@@ -189,7 +192,8 @@ def calibrate_batter(path, rows, model, nmax=160):
     for t in [ps[k] for k in np.linspace(0, len(ps) - 1, min(nmax, len(ps))).astype(int)]:
         ts += [t - 1.5, t - 3.5]
     y0 = int(H * 0.3); ump, tall = [], []
-    for t in ts:
+    for k, t in enumerate(ts):
+        if tick: tick(k / len(ts))
         cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000); ok, f = cap.read()
         if not ok: continue
         r = model.predict(f[y0:], classes=[0], conf=0.25, verbose=False, imgsz=640)[0]
@@ -215,8 +219,9 @@ def calibrate_batter(path, rows, model, nmax=160):
                 n_rh=int(len(L)), n_lh=int(len(R)))
     return zone
 
-def detect_batter(path, zone, model):
+def detect_batter(path, zone, model, tick=None):
     cap = cv2.VideoCapture(path); fps = cap.get(5) or 30; step = max(1, int(round(fps * STEP)))
+    total = cap.get(7) or 0
     W = int(cap.get(3)); H = int(cap.get(4))
     x0 = max(0, int(zone['cx'][0] - 0.5 * zone['hmed'])); x1 = min(W, int(zone['cx'][1] + 0.5 * zone['hmed']))
     y0 = max(0, int(zone['foot'][0] - 1.6 * zone['hmed'])); y1 = H
@@ -238,19 +243,32 @@ def detect_batter(path, zone, model):
                         col = cv2.cvtColor(patch.reshape(1, -1, 3), cv2.COLOR_BGR2LAB).reshape(-1, 3).mean(0).tolist() if patch.size else None
                         best = (side, cf, col)
             out.append((int(best is not None), best[0] if best else '', [round(x, 1) for x in best[2]] if best and best[2] else None))
+            if tick and total: tick(min(1.0, i / total))
         i += 1
     return out
 
 
 
-def analyze(path):
+# 분석 단계가 전체에서 차지하는 구간(걸리는 시간 어림: 스코어보드 40초, 배터박스 40초, 타자 4~5분) — 상태 창의 진행 막대
+READ, FIND = '스코어보드 읽는 중', '타자 찾는 중'
+
+
+def sub_progress(on_progress, label, a, b):
+    """단계 안의 진행(0~1)을 전체의 a~b 구간으로 옮겨 알린다. 들을 곳이 없으면 None"""
+    if on_progress is None: return None
+    return lambda f: on_progress(label, a + (b - a) * min(1.0, max(0.0, f)))
+
+
+def analyze(path, on_progress=None):
+    """on_progress(단계 이름, 0~1)는 진행을 알릴 때만 쓴다. 신호는 달라지지 않는다"""
     from ultralytics import YOLO
     model = YOLO('yolov8n.pt')
-    pos = calibrate_scoreboard(path); print('스코어보드 좌표', pos, flush=True)
-    rows = extract_scoreboard(path, pos); print('투구 감지', len(pitch_times(rows)), flush=True)
-    zone = calibrate_batter(path, rows, model)
+    part = lambda label, a, b: sub_progress(on_progress, label, a, b)
+    pos = calibrate_scoreboard(path, tick=part(READ, 0, 0.05)); print('스코어보드 좌표', pos, flush=True)
+    rows = extract_scoreboard(path, pos, tick=part(READ, 0.05, 0.11)); print('투구 감지', len(pitch_times(rows)), flush=True)
+    zone = calibrate_batter(path, rows, model, tick=part(FIND, 0.11, 0.22))
     print('배터박스', {k: round(v, 1) if isinstance(v, float) else v for k, v in zone.items()}, flush=True)
-    bat = detect_batter(path, zone, model)
+    bat = detect_batter(path, zone, model, tick=part(FIND, 0.22, 1.0))
     for r, (b, s, c) in zip(rows, bat): r['batter'] = b; r['side'] = s; r['col'] = c
     return dict(pos=pos, zone=zone, rows=rows)
 

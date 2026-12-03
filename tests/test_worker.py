@@ -426,12 +426,14 @@ class MediaCleanup(unittest.TestCase):
         def fake_download(url, out, need_src=True):
             calls.append(url); a = os.path.join(out, 'analysis_360p.mp4'); open(a, 'w').close(); return a, None
         old = (m.download, m.analyze, wp.run_alignment, wp.known_sides)
-        m.download, m.analyze = fake_download, lambda a: {'rows': []}
+        heard = []
+        m.download, m.analyze = fake_download, lambda a, on_progress=None: heard.append(on_progress) or {'rows': []}
         wp.run_alignment, wp.known_sides = (lambda rows, rec, known: ({'freezes': []}, ('res', 1.0, 'top'))), (lambda: {})
         try:
             wp.analyze_video('VidNew00001', [])
             out = os.path.join(self.dir.name, 'out_VidNew00001')
             self.assertEqual(self.left(out), ['.worker', 'signals.json'])
+            self.assertEqual(heard, [wp.progress.step])              # 분석 진행을 상태 창에 알린다
             wp.analyze_video('VidNew00001', [])                     # 신호 캐시가 있으면 다시 받지 않는다
             self.assertEqual(len(calls), 1)
         finally:
