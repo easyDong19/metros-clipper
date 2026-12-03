@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import metros_clipper as m  # noqa: E402
 from clip_worker_client import ConflictError, RejectedError, WorkerError  # noqa: E402
 import progress  # noqa: E402
+import reqlog  # noqa: E402
 import resilience as rz  # noqa: E402
 from record_from_task import record_from_task  # noqa: E402
 from report_from_pas import report_from_pas  # noqa: E402
@@ -47,26 +48,37 @@ class VideoGone(WorkerStop):
 
 def _yt(fn, what=''):
     """yt-dlp를 부르는 일을 하고, 실패를 끊김(Transient)·막힘(BotBlocked)·영상 없음(VideoGone)으로 바꾼다.
-    what은 막혔을 때 남길 요청 이름"""
-    try: return fn()
+    what은 요청 이름이다. 나간 요청은 기록하고(reqlog), 막혔으면 그 이름을 들고 올린다"""
+    def why(e):
+        if isinstance(e, subprocess.TimeoutExpired): return {'why': 'timeout'}
+        return rz.ytdlp_detail(e) if _is_ytdlp(e) else {}
+    try: return reqlog.call('ytdlp', what, fn, why=why)
     except subprocess.TimeoutExpired: raise rz.Transient() from None
     except subprocess.CalledProcessError as e:
-        if 'yt_dlp' not in ' '.join(map(str, e.cmd or [])): raise
+        if not _is_ytdlp(e): raise
         kind = rz.ytdlp_kind(e)
         if kind == 'bot': raise rz.BotBlocked(what) from None
         if kind == 'gone': raise VideoGone() from None
         raise rz.Transient() from None
 
 
+def _is_ytdlp(e):
+    return isinstance(e, subprocess.CalledProcessError) and 'yt_dlp' in ' '.join(map(str, e.cmd or []))
+
+
 READING, RECEIVING = '영상 정보 읽기', '영상 받기'   # 막혔을 때 남기는 요청 이름
-_channels = {}   # 영상 ID → 채널 ID. 한 실행에서 영상마다 한 번만 묻는다(클립마다 물으면 경기당 수십 번, 2026-12-03 막힘)
+_channels = {}   # 영상 ID → 채널 ID. 한 실행에서 영상마다 한 번만 묻는다(클립마다 물으면 경기당 수십 번)
 
 
 def _note_block(e):
-    """유튜브가 막았다: 어느 요청이었는지 상태 파일과 기록에 남긴다"""
+    """유튜브가 막았다: 어느 요청이었는지, 그 앞 한 시간에 무엇을 몇 번 보냈는지 남긴다"""
     note = rz.block_note(e)
     progress.update(stop_note=note)
-    print(f"[작업기] 유튜브가 막았어요: {note or '어느 요청인지 모름'}", flush=True)
+    status, reason = rz.http_reason(e)
+    said = f" ({' '.join(str(x) for x in (status, reason) if x)})" if status is not None else ''
+    print(f"[작업기] 유튜브가 막았어요: {note or '어느 요청인지 모름'}{said}", flush=True)
+    sent = ' · '.join(f'{rz.request_name(w)} {n}' for w, n in sorted(reqlog.counts().items(), key=lambda x: -x[1]))
+    if sent: print(f'[작업기] 막히기 전 1시간 요청: {sent}', flush=True)
 
 
 def channel_of(video_id):

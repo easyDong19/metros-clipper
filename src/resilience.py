@@ -69,11 +69,45 @@ def classify_upload_error(e):
     return 'stop'
 
 
+REQUEST_NAMES = {'videos.insert': '클립 올리기', 'videos.delete': '클립 지우기', 'videos.list': '클립 확인',
+                 'playlists.insert': '재생목록 만들기', 'playlists.update': '재생목록 이름 바꾸기', 'playlists.list': '재생목록 읽기',
+                 'playlistItems.insert': '재생목록에 넣기', 'playlistItems.delete': '재생목록에서 빼기',
+                 'playlistItems.list': '재생목록 항목 읽기'}
+
+
+def request_name(what):
+    """요청 기록의 이름(유튜브 API 메서드) → 화면·기록에 쓰는 말"""
+    return REQUEST_NAMES.get(what, what)
+
+
+def http_detail(e):
+    """유튜브 API 오류에서 요청 기록에 남길 것: 상태 · 이유 · 유튜브가 준 문구 · Retry-After (다른 예외면 빈 dict)"""
+    status, reason = http_reason(e)
+    if status is None: return {}
+    try: message = str(json.loads(e.content.decode())['error'].get('message') or '')[:200]
+    except Exception: message = ''
+    resp = getattr(e, 'resp', None)
+    retry = resp.get('retry-after') if hasattr(resp, 'get') else None
+    return {'status': status, 'reason': reason, 'message': message, 'retry_after': retry}
+
+
+def ytdlp_detail(e):
+    """yt-dlp 오류에서 요청 기록에 남길 것: 종류(why), 막힘이면 걸린 표지와 유튜브가 준 문구.
+    다른 오류 문구에는 파일 경로가 들어갈 수 있어 남기지 않는다"""
+    out = ' '.join(x for x in (getattr(e, 'stderr', None), getattr(e, 'stdout', None)) if isinstance(x, str))
+    kind = classify_ytdlp(out)
+    if kind != 'bot': return {'why': kind}
+    line = next((ln.strip() for ln in out.splitlines() if 'ERROR' in ln), out.strip())
+    return {'why': kind, 'sign': next(s for s in BOT_SIGNS if s in out.lower()), 'message': line[:200]}
+
+
 def block_note(e):
     """막힌 요청이 무엇이었나(상태 창·기록용, 토큰이나 경로는 없다). 모르면 None"""
     if isinstance(e, BotBlocked): return str(e) or None
     status, reason = http_reason(e)
-    return f'유튜브 API {reason or status}' if status is not None else None
+    if status is None: return None
+    what = getattr(e, 'what', None)
+    return request_name(what) if what else f'유튜브 API {reason or status}'
 
 
 def online(urls=CHECK_URLS, timeout=10):
