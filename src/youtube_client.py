@@ -6,8 +6,12 @@
   작업기는 `python tools/worker.py --login`을 다시 하라고 알린다.
 - 클립은 반드시 일부공개(unlisted)로 올린다. privacyStatus를 빠뜨리면 기본이 공개(public)다.
 - 요청마다 할당량 장부(quota.QuotaLedger)에 적는다. 넘을 것 같으면 요청 전에 멈춘다.
+- 나간 요청은 하나씩 기록한다(reqlog, state/requests.jsonl). 막혔을 때 어느 요청이 얼마나 나갔는지 본다.
 """
 import os, stat
+
+import reqlog
+import resilience as rz
 
 SCOPES = ['https://www.googleapis.com/auth/youtube.upload', 'https://www.googleapis.com/auth/youtube']
 CATEGORY_SPORTS = '17'
@@ -79,9 +83,15 @@ class YouTube:
     def __init__(self, service, ledger, media=_media):
         self.s, self.ledger, self.media = service, ledger, media
 
-    def _run(self, request, cost=0, uploads=0):
+    def _send(self, what, fn):
+        """요청 하나를 보내고 기록한다(reqlog). 실패하면 어느 요청이었는지 오류에 붙여 올린다"""
+        try: return reqlog.call('api', what, fn, why=rz.http_detail)
+        except Exception as e:
+            e.what = what; raise
+
+    def _run(self, what, request, cost=0, uploads=0):
         self.ledger.check(units=cost, uploads=uploads)
-        res = request.execute()
+        res = self._send(what, request.execute)
         self.ledger.spend(units=cost, uploads=uploads)
         return res
 
@@ -90,30 +100,33 @@ class YouTube:
                 'status': {'privacyStatus': 'unlisted', 'embeddable': True, 'selfDeclaredMadeForKids': False}}
         self.ledger.check(uploads=1)
         req = self.s.videos().insert(part='snippet,status', body=body, media_body=self.media(path))
-        res = None
-        while res is None: _, res = req.next_chunk()
+        def send():
+            res = None
+            while res is None: _, res = req.next_chunk()
+            return res
+        res = self._send('videos.insert', send)
         self.ledger.spend(uploads=1)
         return res['id']
 
     def create_playlist(self, title):
         body = {'snippet': {'title': title}, 'status': {'privacyStatus': 'public'}}
-        return self._run(self.s.playlists().insert(part='snippet,status', body=body), COST['create_playlist'])['id']
+        return self._run('playlists.insert', self.s.playlists().insert(part='snippet,status', body=body), COST['create_playlist'])['id']
 
     def playlist_titles(self, ids):
         out = {}
         for i in range(0, len(ids), 50):
-            res = self._run(self.s.playlists().list(part='snippet', id=','.join(ids[i:i + 50]), maxResults=50), COST['list'])
+            res = self._run('playlists.list', self.s.playlists().list(part='snippet', id=','.join(ids[i:i + 50]), maxResults=50), COST['list'])
             out.update({p['id']: p['snippet']['title'] for p in res.get('items', [])})
         return out
 
     def rename_playlist(self, playlist_id, title):
         body = {'id': playlist_id, 'snippet': {'title': title}}
-        self._run(self.s.playlists().update(part='snippet', body=body), COST['rename_playlist'])
+        self._run('playlists.update', self.s.playlists().update(part='snippet', body=body), COST['rename_playlist'])
 
     def insert_item(self, playlist_id, video_id, position):
         body = {'snippet': {'playlistId': playlist_id, 'position': position,
                             'resourceId': {'kind': 'youtube#video', 'videoId': video_id}}}
-        return self._run(self.s.playlistItems().insert(part='snippet', body=body), COST['insert_item'])['id']
+        return self._run('playlistItems.insert', self.s.playlistItems().insert(part='snippet', body=body), COST['insert_item'])['id']
 
     def list_items(self, playlist_id):
         """[(재생목록 항목 ID, 영상 ID)]"""
@@ -121,7 +134,7 @@ class YouTube:
         while True:
             kw = dict(part='snippet', playlistId=playlist_id, maxResults=50)
             if token: kw['pageToken'] = token
-            try: res = self._run(self.s.playlistItems().list(**kw), COST['list'])
+            try: res = self._run('playlistItems.list', self.s.playlistItems().list(**kw), COST['list'])
             except Exception as e:
                 if _not_found(e): return []
                 raise
@@ -130,13 +143,13 @@ class YouTube:
             if not token: return items
 
     def delete_item(self, item_id):
-        try: self._run(self.s.playlistItems().delete(id=item_id), COST['delete_item'])
+        try: self._run('playlistItems.delete', self.s.playlistItems().delete(id=item_id), COST['delete_item'])
         except Exception as e:
             if not _not_found(e): raise
 
     def delete_video(self, video_id):
         """지웠으면 True, 이미 없으면 False"""
-        try: self._run(self.s.videos().delete(id=video_id), COST['delete_video']); return True
+        try: self._run('videos.delete', self.s.videos().delete(id=video_id), COST['delete_video']); return True
         except Exception as e:
             if _not_found(e): return False
             raise
@@ -144,6 +157,6 @@ class YouTube:
     def existing_videos(self, ids):
         found = set()
         for i in range(0, len(ids), 50):
-            res = self._run(self.s.videos().list(part='id', id=','.join(ids[i:i + 50]), maxResults=50), COST['list'])
+            res = self._run('videos.list', self.s.videos().list(part='id', id=','.join(ids[i:i + 50]), maxResults=50), COST['list'])
             found |= {v['id'] for v in res.get('items', [])}
         return found

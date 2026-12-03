@@ -21,6 +21,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'src'))
 from clip_worker_client import AuthError, ContractError, WorkerClient, WorkerError  # noqa: E402
 import progress  # noqa: E402
+import reqlog  # noqa: E402
 import resilience as rz  # noqa: E402
 import watch  # noqa: E402
 import worker_pipeline as wp  # noqa: E402
@@ -154,6 +155,7 @@ def main():
     lock = take_lock(os.path.join(ROOT, 'state', 'worker.lock'))  # 끝날 때까지 쥐고 있는다
     if lock is None: return print('[작업기] 다른 작업기가 실행 중이에요. 끝나면 다시 실행해 주세요', flush=True)
     progress.configure(os.path.join(ROOT, 'state', 'status.json'))
+    reqlog.configure(os.path.join(ROOT, 'state', 'requests.jsonl')); reqlog.trim()   # 유튜브로 나간 요청 기록
     started = time.time()
     progress.update(pid=os.getpid(), started_at=started, finished_at=None, stop=None, stop_note=None, step=None, stage='시작',
                     detail=None, resume_at=None, current_game=None, next_check=watch.next_check(started) if a.watch else None)
