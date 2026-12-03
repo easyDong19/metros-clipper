@@ -45,24 +45,39 @@ class VideoGone(WorkerStop):
     code = 'video_unavailable'
 
 
-def _yt(fn):
-    """yt-dlp를 부르는 일을 하고, 실패를 끊김(Transient)·막힘(BotBlocked)·영상 없음(VideoGone)으로 바꾼다"""
+def _yt(fn, what=''):
+    """yt-dlp를 부르는 일을 하고, 실패를 끊김(Transient)·막힘(BotBlocked)·영상 없음(VideoGone)으로 바꾼다.
+    what은 막혔을 때 남길 요청 이름"""
     try: return fn()
     except subprocess.TimeoutExpired: raise rz.Transient() from None
     except subprocess.CalledProcessError as e:
         if 'yt_dlp' not in ' '.join(map(str, e.cmd or [])): raise
         kind = rz.ytdlp_kind(e)
-        if kind == 'bot': raise rz.BotBlocked() from None
+        if kind == 'bot': raise rz.BotBlocked(what) from None
         if kind == 'gone': raise VideoGone() from None
         raise rz.Transient() from None
 
 
+READING, RECEIVING = '영상 정보 읽기', '영상 받기'   # 막혔을 때 남기는 요청 이름
+_channels = {}   # 영상 ID → 채널 ID. 한 실행에서 영상마다 한 번만 묻는다(클립마다 물으면 경기당 수십 번, 2026-12-03 막힘)
+
+
+def _note_block(e):
+    """유튜브가 막았다: 어느 요청이었는지 상태 파일과 기록에 남긴다"""
+    note = rz.block_note(e)
+    progress.update(stop_note=note)
+    print(f"[작업기] 유튜브가 막았어요: {note or '어느 요청인지 모름'}", flush=True)
+
+
 def channel_of(video_id):
-    """영상의 채널 ID (받지 않고 정보만 읽는다)"""
+    """영상의 채널 ID (받지 않고 정보만 읽는다). 한 번 읽은 영상은 다시 묻지 않는다"""
+    if video_id in _channels: return _channels[video_id]
     cmd = [sys.executable, '-m', 'yt_dlp', '--skip-download', '--no-warnings', '--print', 'channel_id',
            f'https://www.youtube.com/watch?v={video_id}']
-    out = _yt(lambda: subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=True))
-    return out.stdout.strip()
+    out = _yt(lambda: subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=True), what=READING)
+    channel = out.stdout.strip()
+    if channel: _channels[video_id] = channel
+    return channel
 
 
 def run_alignment(rows, rec, known=None):
@@ -90,7 +105,7 @@ def known_sides():
 # 표식이 없는 폴더(작업기 전에 손으로 만든 분석·검증용)는 건드리지 않는다. signals.json은 남긴다(다시 분석할 때 캐시).
 MARK = '.worker'
 MEDIA = ('analysis_360p.mp4', 'source_720p.mp4')
-RECEIVING = '영상 받는 중'
+GETTING = '영상 받는 중'   # 상태 창 진행 줄
 SWEEP_DAYS = 14
 
 
@@ -149,8 +164,8 @@ def analyze_video(video_id, rec):
     cache = os.path.join(out, 'signals.json')
     if os.path.exists(cache): sig = json.load(open(cache))
     else:
-        progress.step(RECEIVING, folder=os.path.basename(out))
-        ana, _ = _yt(lambda: m.download(f'https://www.youtube.com/watch?v={video_id}', out, need_src=False))
+        progress.step(GETTING, folder=os.path.basename(out))
+        ana, _ = _yt(lambda: m.download(f'https://www.youtube.com/watch?v={video_id}', out, need_src=False), what=RECEIVING)
         sig = m.analyze(ana, on_progress=progress.step); json.dump(sig, open(cache, 'w'))
         drop_analysis_video(video_id)
     hl, best = run_alignment(sig['rows'], rec, known_sides())
@@ -165,8 +180,8 @@ def cut_clip(task, item, channel_of=channel_of):
     if item['source_channel'] != 'association' or channel_of(vid) != ASSOCIATION_CHANNEL_ID: raise ChannelNotAllowed(vid)
     out = video_dir(vid); os.makedirs(os.path.join(out, 'clips'), exist_ok=True)
     receiving = not os.path.exists(os.path.join(out, MEDIA[1]))
-    if receiving: progress.step(RECEIVING, folder=os.path.basename(out))
-    try: _, src = _yt(lambda: m.download(f'https://www.youtube.com/watch?v={vid}', out, need_src=True))
+    if receiving: progress.step(GETTING, folder=os.path.basename(out))
+    try: _, src = _yt(lambda: m.download(f'https://www.youtube.com/watch?v={vid}', out, need_src=True), what=RECEIVING)
     finally:
         if receiving: progress.step(None)   # 받고 나면 막대는 올린 클립 수로 돌아간다
     path = os.path.join(out, 'clips', f"{task['job_id'][:8]}_pa{item['pa_no']:03d}.mp4")
@@ -207,8 +222,8 @@ def tick(client, analyze=analyze_task, youtube=None, check=rz.online, sleep=time
         finally: progress.step(None)   # 분석이 어떻게 끝나든 진행 막대를 지운다
     except rz.Transient:
         return rz.stop_reason(check)
-    except rz.BotBlocked:
-        return 'stop:bot'
+    except rz.BotBlocked as e:
+        _note_block(e); return 'stop:bot'
     except WorkerStop as e:
         client.fail(job, 'analyze', e.code); progress.game(task['game']['id'], job_status='failed'); return 'fail'
     except ValueError:
@@ -249,6 +264,7 @@ def _youtube_task(youtube, task, check=rz.online, sleep=time.sleep):
         except Exception as e:
             kind = rz.classify_upload_error(e)
             if kind == 'limit': progress.update(stop_note=rz.http_reason(e)[1] or None)  # 어느 한도인지(상태 창)
+            if kind == 'bot': _note_block(e)                                             # 어느 요청이 막혔는지
             if kind in ('limit', 'bot'): return f'stop:{kind}'
             if kind != 'transient':
                 if isinstance(e, WorkerError): print(f'[작업기] {e}', flush=True)  # 사이트가 준 까닭(토큰은 없다)

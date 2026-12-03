@@ -30,7 +30,7 @@ class Transient(Exception):
 
 
 class BotBlocked(Exception):
-    """유튜브가 이 맥의 요청을 막았다(봇 확인·429). 하루 쉰다"""
+    """유튜브가 이 맥의 요청을 막았다(봇 확인·429). 하루 쉰다. 메시지는 막힌 요청(영상 정보 읽기·영상 받기)"""
 
 
 def classify_ytdlp(text):
@@ -67,6 +67,13 @@ def classify_upload_error(e):
     if status == 429 or reason in ('rateLimitExceeded', 'userRateLimitExceeded'): return 'bot'
     if status >= 500: return 'transient'
     return 'stop'
+
+
+def block_note(e):
+    """막힌 요청이 무엇이었나(상태 창·기록용, 토큰이나 경로는 없다). 모르면 None"""
+    if isinstance(e, BotBlocked): return str(e) or None
+    status, reason = http_reason(e)
+    return f'유튜브 API {reason or status}' if status is not None else None
 
 
 def online(urls=CHECK_URLS, timeout=10):
@@ -112,23 +119,33 @@ def pause(span, sleep=time.sleep, rand=random.uniform):
 
 
 class Cooldown:
-    """유튜브가 막았을 때 쉬는 시각을 state/cooldown.json에 둔다"""
+    """유튜브가 막았을 때 쉬는 시각과 막힌 요청을 state/cooldown.json에 둔다"""
 
     def __init__(self, path, now=lambda: dt.datetime.now(dt.timezone.utc)):
         self.path, self.now = path, now
 
-    def until(self):
+    def _load(self):
         try:
-            with open(self.path, encoding='utf-8') as f: return dt.datetime.fromisoformat(json.load(f)['until'])
-        except (OSError, ValueError, KeyError): return None
+            with open(self.path, encoding='utf-8') as f: data = json.load(f)
+        except (OSError, ValueError): return {}
+        return data if isinstance(data, dict) else {}
+
+    def until(self):
+        try: return dt.datetime.fromisoformat(self._load()['until'])
+        except (ValueError, KeyError, TypeError): return None
+
+    def what(self):
+        """막힌 요청(없거나 모르면 None)"""
+        return self._load().get('what') or None
 
     def active(self):
         u = self.until(); return u is not None and self.now() < u
 
-    def start(self, hours=COOLDOWN_HOURS):
+    def start(self, hours=COOLDOWN_HOURS, what=None):
         os.makedirs(os.path.dirname(self.path) or '.', exist_ok=True)
         until = self.now() + dt.timedelta(hours=hours)
-        with open(self.path, 'w', encoding='utf-8') as f: json.dump({'until': until.isoformat()}, f)
+        with open(self.path, 'w', encoding='utf-8') as f:
+            json.dump({'until': until.isoformat(), **({'what': what} if what else {})}, f, ensure_ascii=False)
         return until
 
 

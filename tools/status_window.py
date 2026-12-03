@@ -101,6 +101,17 @@ def progress_bar(s, received=None):
     return None
 
 
+def health_dots(h):
+    """연결 줄의 점 [(이름, 글자, 색)]. 유튜브가 막아 쉬는 중이면 막힘으로 보인다(언제까지인지는 이유 줄에 있다)"""
+    out = []
+    for name in ('인터넷', '사이트', '유튜브'):
+        ok = h.get(name)
+        text, color = f'● {name}', GRAY if ok is None else GREEN if ok else RED
+        if name == '유튜브' and h.get('cooldown'): text, color = '● 유튜브 막힘', RED
+        out.append((name, text, color))
+    return out
+
+
 def tone(s, now, scheduled=None):
     """맨 윗줄 점의 뜻: run(도는 중) · rest(쉬는 중, 저절로 이어 감) · stop(멈춤, 사람이 봐야 함)"""
     if running(s): return 'run'
@@ -216,12 +227,7 @@ class Window:
                 tk.Label(cell, text='●', fg=TONES[tone(s, now, h.get('scheduled'))], font=self.font).pack(side='left', padx=(0, 4))
             if k == '진행': self.draw_bar(cell, progress_bar(s, got)[1], got)
             tk.Label(cell, text=v, anchor='w', justify='left', wraplength=310 if i == 0 else 200 if k == '진행' else 330, font=self.font).pack(side='left')
-        for name, d in self.dots.items():
-            ok = h.get(name)
-            text, color = f'● {name}', GRAY if ok is None else GREEN if ok else RED
-            if name == '유튜브' and h.get('cooldown'):
-                text, color = f"● 유튜브 막힘 · {h['cooldown'].astimezone().strftime('%m/%d %H:%M')}까지 쉼", RED
-            d.configure(text=text, fg=color)
+        for name, text, color in health_dots(h): self.dots[name].configure(text=text, fg=color)
         self.list.configure(state='normal'); self.list.delete('1.0', 'end')
         for name, status, now_row in game_rows(s):
             self.list.insert('end', name, ('now',) if now_row else ())
