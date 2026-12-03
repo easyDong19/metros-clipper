@@ -90,6 +90,7 @@ def known_sides():
 # 표식이 없는 폴더(작업기 전에 손으로 만든 분석·검증용)는 건드리지 않는다. signals.json은 남긴다(다시 분석할 때 캐시).
 MARK = '.worker'
 MEDIA = ('analysis_360p.mp4', 'source_720p.mp4')
+RECEIVING = '영상 받는 중'
 SWEEP_DAYS = 14
 
 
@@ -148,8 +149,9 @@ def analyze_video(video_id, rec):
     cache = os.path.join(out, 'signals.json')
     if os.path.exists(cache): sig = json.load(open(cache))
     else:
+        progress.step(RECEIVING, folder=os.path.basename(out))
         ana, _ = _yt(lambda: m.download(f'https://www.youtube.com/watch?v={video_id}', out, need_src=False))
-        sig = m.analyze(ana); json.dump(sig, open(cache, 'w'))
+        sig = m.analyze(ana, on_progress=progress.step); json.dump(sig, open(cache, 'w'))
         drop_analysis_video(video_id)
     hl, best = run_alignment(sig['rows'], rec, known_sides())
     if best is None: raise WorkerStop('우리 팀 타석을 찾지 못함')
@@ -162,7 +164,11 @@ def cut_clip(task, item, channel_of=channel_of):
     vid = item['source_video_id']
     if item['source_channel'] != 'association' or channel_of(vid) != ASSOCIATION_CHANNEL_ID: raise ChannelNotAllowed(vid)
     out = video_dir(vid); os.makedirs(os.path.join(out, 'clips'), exist_ok=True)
-    _, src = _yt(lambda: m.download(f'https://www.youtube.com/watch?v={vid}', out, need_src=True))
+    receiving = not os.path.exists(os.path.join(out, MEDIA[1]))
+    if receiving: progress.step(RECEIVING, folder=os.path.basename(out))
+    try: _, src = _yt(lambda: m.download(f'https://www.youtube.com/watch?v={vid}', out, need_src=True))
+    finally:
+        if receiving: progress.step(None)   # 받고 나면 막대는 올린 클립 수로 돌아간다
     path = os.path.join(out, 'clips', f"{task['job_id'][:8]}_pa{item['pa_no']:03d}.mp4")
     if not os.path.exists(path):
         subprocess.run([m.ffmpeg_exe(), '-y', '-loglevel', 'error', '-ss', str(item['start_s']), '-to', str(item['end_s']),
@@ -197,7 +203,8 @@ def tick(client, analyze=analyze_task, youtube=None, check=rz.online, sleep=time
     if task['kind'] != 'analyze': return f"skip:{task['kind']}"
     job = task['job_id']
     try:
-        report = rz.retrying(lambda: analyze(task), check=check, sleep=sleep)
+        try: report = rz.retrying(lambda: analyze(task), check=check, sleep=sleep)
+        finally: progress.step(None)   # 분석이 어떻게 끝나든 진행 막대를 지운다
     except rz.Transient:
         return rz.stop_reason(check)
     except rz.BotBlocked:

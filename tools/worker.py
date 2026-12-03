@@ -3,7 +3,7 @@
 python tools/worker.py                       # 남은 작업: 분석 → 업로드·재생목록 → 내리기 → 재생목록 맞추기
 python tools/worker.py --game 2026-07-04     # 그 경기 작업을 만들고(동의를 묻는다) 이어서 처리 (사이트 ADR-0055)
 python tools/worker.py --login               # 유튜브 팀 채널 로그인(처음, 그리고 7일마다 만료되면)
-python tools/worker.py --watch               # launchd가 6시간마다 실행: 클립 없는 끝난 경기를 맥 창으로 묻고 처리 (사이트 ADR-0057)
+python tools/worker.py --watch               # launchd가 0·6·12·18시에 실행: 클립 없는 끝난 경기를 맥 창으로 묻고 처리 (사이트 ADR-0057)
 python tools/worker.py --status              # 상태 창: 지금 단계·진행·연결 상태·예상 끝
 
 owner가 사이트 경기 관리에서 클립 만들기를 누른 뒤 실행하거나, --game으로 작업을 직접 만든다.
@@ -43,7 +43,6 @@ def load_env(path):
 
 
 notify = watch.notify
-WATCH_EVERY = 6 * 3600
 STATUS_WINDOW = os.path.join(ROOT, 'tools', 'status_window.py')
 
 
@@ -150,8 +149,8 @@ def main():
     if lock is None: return print('[작업기] 다른 작업기가 실행 중이에요. 끝나면 다시 실행해 주세요', flush=True)
     progress.configure(os.path.join(ROOT, 'state', 'status.json'))
     started = time.time()
-    progress.update(pid=os.getpid(), started_at=started, finished_at=None, stop=None, stop_note=None, stage='시작',
-                    detail=None, resume_at=None, current_game=None, next_check=started + WATCH_EVERY if a.watch else None)
+    progress.update(pid=os.getpid(), started_at=started, finished_at=None, stop=None, stop_note=None, step=None, stage='시작',
+                    detail=None, resume_at=None, current_game=None, next_check=watch.next_check(started) if a.watch else None)
     if a.watch:   # 건너뛴 까닭도 상태 창에 남긴다
         if watch.battery_low():
             progress.finish('battery'); return print('[작업기] 배터리가 20% 미만이라 다음 확인 때 해요', flush=True)

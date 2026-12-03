@@ -1,6 +1,6 @@
 """작업기 확인 모드 (사이트 ADR-0057).
 
-launchd가 로그인 때와 6시간마다 `python tools/worker.py --watch`를 실행한다.
+launchd가 로그인 때와 하루 네 번(0·6·12·18시) `python tools/worker.py --watch`를 실행한다. 그 시각에 맥이 잠들어 있었으면 깨어날 때 한 번 한다.
 1. clip-worker에 `pending`을 묻는다: 올해 1월 1일(KST) 이후 끝났는데 클립도 작업도 없는 우리 조 리그 경기.
 2. 협회 영상이 붙은 경기가 있으면 맥 확인 창으로 묻는다. `올리기`를 누른 경우에만 `request`를 보낸다.
    `나중에`를 누르거나 1시간 동안 답이 없으면 다음 확인 때 다시 묻는다.
@@ -21,6 +21,17 @@ UPLOAD = '올리기'
 LATER = '나중에'
 ANSWER_SECONDS = 3600
 LOW_BATTERY = 20
+# 확인 시각(맥 현지 시각의 시, 6시간 간격). tools/watch_install.sh의 StartCalendarInterval과 같아야 한다(테스트가 맞춰 본다).
+# 간격(StartInterval)으로 두면 launchd가 깨어 있던 시간만 세서, 잠든 만큼 확인이 뒤로 밀렸다(2026-12-03)
+WATCH_HOURS = (0, 6, 12, 18)
+
+
+def next_check(ts, hours=WATCH_HOURS):
+    """ts(초) 뒤에 오는 첫 확인 시각(초)"""
+    at = dt.datetime.fromtimestamp(ts)
+    day = at.replace(hour=0, minute=0, second=0, microsecond=0)
+    slots = [day.replace(hour=h) for h in hours] + [(day + dt.timedelta(days=1)).replace(hour=hours[0])]
+    return next(s for s in slots if s > at).timestamp()
 
 
 def since_kst(now):

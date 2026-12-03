@@ -83,6 +83,60 @@ class Writes(unittest.TestCase):
         self.assertEqual(wp._youtube_task(YT(), task, check=lambda: True, sleep=lambda s: None), 'stop:limit')
         self.assertEqual(progress.load(self.path)['stop_note'], 'uploadLimitExceeded')
 
+    def test_step_records_progress_and_clears(self):
+        progress.step('타자 찾는 중', 0.4267)
+        self.assertEqual(progress.load(self.path)['step'], {'label': '타자 찾는 중', 'frac': 0.43})
+        progress.step('영상 받는 중', folder='out_abc')
+        self.assertEqual(progress.load(self.path)['step'], {'label': '영상 받는 중', 'folder': 'out_abc'})
+        progress.step(None)
+        self.assertNotIn('step', progress.load(self.path))
+
+    def test_step_writes_only_when_percent_changes(self):
+        progress.step('타자 찾는 중', 0.101)
+        at = progress.load(self.path)['updated_at']
+        progress.step('타자 찾는 중', 0.104)           # 같은 10% → 파일을 다시 쓰지 않는다
+        self.assertEqual(progress.load(self.path)['updated_at'], at)
+        progress.step('타자 찾는 중', 0.11)
+        self.assertEqual(progress.load(self.path)['step']['frac'], 0.11)
+
+    def test_claim_and_finish_clear_step(self):
+        progress.step('타자 찾는 중', 0.9)
+        progress.claimed(TASK)
+        self.assertNotIn('step', progress.load(self.path))
+        progress.step('타자 찾는 중', 0.9)
+        progress.finish('done')
+        self.assertNotIn('step', progress.load(self.path))
+
+    def test_tick_clears_step_after_analysis(self):
+        class Site:
+            def claim(self, youtube_ready): return {'task': TASK}
+            def report(self, body): return {'status': 'uploading'}
+            def fail(self, *a): pass
+        def analyze(task):
+            progress.step('타자 찾는 중', 0.5); return {'op': 'report', 'clips': []}
+        wp.tick(Site(), analyze=analyze)
+        self.assertNotIn('step', progress.load(self.path))
+        def broken(task):
+            progress.step('타자 찾는 중', 0.5); raise KeyError('x')
+        self.assertEqual(wp.tick(Site(), analyze=broken), 'fail')
+        self.assertNotIn('step', progress.load(self.path))
+
+    def test_download_marks_receiving_folder(self):
+        import metros_clipper as m
+        from unittest import mock
+        seen = []
+        def fake_download(url, out, need_src=True):
+            seen.append(progress.load(self.path).get('step')); return os.path.join(out, 'a.mp4'), os.path.join(out, 's.mp4')
+        item = {'source_video_id': 'VidNew00001', 'source_channel': 'association', 'pa_no': 1, 'start_s': 1, 'end_s': 9}
+        with mock.patch.object(wp, 'ROOT', self.dir.name), mock.patch.object(m, 'download', fake_download), \
+             mock.patch.object(wp.subprocess, 'run', lambda *a, **k: None):
+            wp.cut_clip({'job_id': 'job12345'}, item, channel_of=lambda v: wp.ASSOCIATION_CHANNEL_ID)
+            self.assertEqual(seen, [{'label': '영상 받는 중', 'folder': 'out_VidNew00001'}])
+            self.assertNotIn('step', progress.load(self.path))       # 받고 나면 올린 클립 수로 돌아간다
+            open(os.path.join(self.dir.name, 'out_VidNew00001', 'source_720p.mp4'), 'w').close()
+            wp.cut_clip({'job_id': 'job12345'}, item, channel_of=lambda v: wp.ASSOCIATION_CHANNEL_ID)
+            self.assertEqual(seen[1], None)                           # 이미 받은 원본이면 받는 중으로 바꾸지 않는다
+
     def test_noop_without_configure(self):
         progress.configure(None)
         progress.update(stage='x'); progress.game('g', job_status='done'); progress.bump('uploads_today')
@@ -128,7 +182,8 @@ class WorkerEnds(unittest.TestCase):
 
     def test_skips_leave_a_reason(self):
         s = self.run_main(battery_low=True)
-        self.assertEqual(s['stop'], {'code': 'battery'}); self.assertTrue(s['finished_at']); self.assertTrue(s['next_check'])
+        self.assertEqual(s['stop'], {'code': 'battery'}); self.assertTrue(s['finished_at'])
+        self.assertEqual(s['next_check'], self.w.watch.next_check(s['started_at']))   # 정해진 시각(잠들어도 밀리지 않는다)
         self.assertEqual(self.run_main(online=False)['stop'], {'code': 'offline'})
 
     def test_errors_leave_a_reason(self):
@@ -143,6 +198,55 @@ class WorkerEnds(unittest.TestCase):
         self.run_main(hello=KeyError('x'), on_start=seen.update)
         self.assertNotIn('stop', seen); self.assertNotIn('finished_at', seen)
         self.assertEqual(seen['stage'], '시작')
+
+
+class Schedule(unittest.TestCase):
+    """확인 시각은 맥 현지 시각 0·6·12·18시. 깨어 있던 시간을 세는 간격이 아니라 시각이라 잠들어도 밀리지 않는다"""
+
+    def at(self, *a): return dt.datetime(*a).timestamp()
+
+    def test_next_check_is_the_next_fixed_hour(self):
+        import watch
+        self.assertEqual(watch.WATCH_HOURS, (0, 6, 12, 18))
+        self.assertEqual(watch.next_check(self.at(2026, 12, 3, 4, 22)), self.at(2026, 12, 3, 6, 0))
+        self.assertEqual(watch.next_check(self.at(2026, 12, 3, 6, 0)), self.at(2026, 12, 3, 12, 0))    # 정각에 돌면 다음 칸
+        self.assertEqual(watch.next_check(self.at(2026, 12, 3, 17, 59, 59)), self.at(2026, 12, 3, 18, 0))
+        self.assertEqual(watch.next_check(self.at(2026, 12, 31, 23, 30)), self.at(2027, 1, 1, 0, 0))
+
+    def test_install_script_registers_the_same_hours(self):
+        import re, watch
+        sh = open(os.path.join(ROOT, 'tools', 'watch_install.sh'), encoding='utf-8').read()
+        self.assertNotIn('<key>StartInterval</key>', sh)      # 깨어 있는 시간만 세서 잠든 만큼 밀렸다(2026-12-03)
+        self.assertIn('<key>StartCalendarInterval</key>', sh)
+        slots = re.findall(r'<key>Hour</key><integer>(\d+)</integer><key>Minute</key><integer>(\d+)</integer>', sh)
+        self.assertEqual(tuple(int(h) for h, _ in slots), watch.WATCH_HOURS)
+        self.assertTrue(all(m == '0' for _, m in slots))
+
+
+class Analysis(unittest.TestCase):
+    """분석 단계가 얼마나 왔는지 알린다(영상 없이: 작은 가짜 영상)"""
+
+    def test_sub_maps_a_step_into_the_whole(self):
+        import metros_clipper as m
+        got = []
+        tick = m.sub_progress(lambda label, frac: got.append((label, round(frac, 3))), '타자 찾는 중', 0.2, 1.0)
+        tick(0); tick(0.5); tick(1.7)
+        self.assertEqual(got, [('타자 찾는 중', 0.2), ('타자 찾는 중', 0.6), ('타자 찾는 중', 1.0)])
+        self.assertIsNone(m.sub_progress(None, 'x', 0, 1))
+
+    def test_frame_loops_report_progress(self):
+        import cv2, numpy as np, metros_clipper as m
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'v.mp4')
+            w = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*'mp4v'), 10, (160, 90))
+            for i in range(60): w.write(np.full((90, 160, 3), i * 4, np.uint8))
+            w.release()
+            pos = {k: (20, 20) for k in ('top', 'bot', 'B1', 'S1', 'O1')}
+            seen = []
+            rows = m.extract_scoreboard(path, pos, tick=seen.append)
+            self.assertEqual(len(seen), len(rows)); self.assertGreater(len(rows), 5)
+            self.assertEqual(seen, sorted(seen)); self.assertEqual(seen[0], 0); self.assertTrue(0.8 < seen[-1] <= 1)
+            self.assertEqual(rows, m.extract_scoreboard(path, pos))      # 알림을 붙여도 신호는 그대로
 
 
 class Stops(unittest.TestCase):
@@ -239,6 +343,41 @@ class Screen(unittest.TestCase):
         self.assertEqual(got['전체'], '경기 0/18 끝 · 클립 약 504개 남음 · 12/7쯤 끝나요')
         self.assertNotIn('다음', got); self.assertNotIn('이유', got)
         self.assertEqual(sw.tone(s, NOW), 'run')
+
+    def test_analysis_shows_progress_bar(self):
+        s = {'pid': os.getpid(), 'stage': '분석 중', 'detail': '2/21 B조 vs MBC청룡', 'step': {'label': '타자 찾는 중', 'frac': 0.42}}
+        self.assertEqual(sw.progress_bar(s), ('타자 찾는 중 · 42%', 0.42))
+        got = sw.lines(s, NOW)
+        self.assertEqual([k for k, _ in got], ['지금', '진행'])
+        self.assertEqual(dict(got)['진행'], '타자 찾는 중 · 42%')
+
+    def test_download_shows_received_size(self):
+        s = {'pid': os.getpid(), 'stage': '분석 중', 'step': {'label': '영상 받는 중', 'folder': 'out_abc'}}
+        self.assertEqual(sw.progress_bar(s, received=132_400_000), ('영상 받는 중 · 132MB', None))   # 전체 크기는 모른다
+        self.assertEqual(sw.progress_bar(s), ('영상 받는 중', None))
+        self.assertEqual(dict(sw.lines(s, NOW, received=5_000_000))['진행'], '영상 받는 중 · 5MB')
+
+    def test_upload_shows_clip_progress(self):
+        s = {'pid': os.getpid(), 'stage': '올리는 중', 'current_game': 'g', 'games': {'g': {'job_status': 'uploading', 'uploaded': 8, 'planned': 27}}}
+        text, frac = sw.progress_bar(s)
+        self.assertEqual(text, '클립 8/27'); self.assertAlmostEqual(frac, 8 / 27)
+        self.assertIsNone(sw.progress_bar(dict(s, games={'g': {'job_status': 'uploading'}})))   # 몇 개인지 아직 모른다
+
+    def test_no_progress_bar_when_not_running(self):
+        s = {'pid': 999999, 'finished_at': 1, 'stage': '끝', 'step': {'label': '타자 찾는 중', 'frac': 0.42}}
+        self.assertIsNone(sw.progress_bar(s))
+        self.assertNotIn('진행', dict(sw.lines(s, NOW)))
+        self.assertIsNone(sw.progress_bar({'pid': os.getpid(), 'stage': '시작'}))
+
+    def test_received_reads_only_worker_folders(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, 'out_abc'))
+            for name, n in (('analysis_360p.mp4.part', 300), ('source_720p.f136.mp4.part', 200), ('signals.json', 50)):
+                with open(os.path.join(root, 'out_abc', name), 'wb') as f: f.write(b'x' * n)
+            self.assertEqual(sw.received({'step': {'folder': 'out_abc'}}, root), 500)      # 받는 영상만 센다
+            self.assertIsNone(sw.received({'step': {'folder': '../secrets'}}, root))        # 작업 폴더 이름만 받는다
+            self.assertIsNone(sw.received({'step': {'label': 'x', 'frac': 0.1}}, root))
+            self.assertIsNone(sw.received({}, root))
 
     def test_resting_shows_minutes(self):
         s = {'pid': os.getpid(), 'stage': '쉬는 중', 'resume_at': NOW.timestamp() + 150}
