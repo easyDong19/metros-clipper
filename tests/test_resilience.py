@@ -50,8 +50,17 @@ class Classify(unittest.TestCase):
         with self.assertRaises(wp.VideoGone): run(ytdlp_error(GONE))
         with self.assertRaises(rz.Transient): run(ytdlp_error(NET))
         with self.assertRaises(rz.Transient): run(subprocess.TimeoutExpired('yt_dlp', 120))
+        with self.assertRaises(rz.BotBlocked) as got: wp._yt(lambda: (_ for _ in ()).throw(ytdlp_error(BOT)), what='영상 받기')
+        self.assertEqual(str(got.exception), '영상 받기')            # 어느 요청이 막혔는지 들고 간다
         ffmpeg = subprocess.CalledProcessError(1, ['ffmpeg', '-i', 'x'])
         with self.assertRaises(subprocess.CalledProcessError): run(ffmpeg)   # yt-dlp 아닌 오류는 그대로
+
+    def test_block_note_says_which_request(self):
+        self.assertEqual(rz.block_note(rz.BotBlocked('영상 정보 읽기')), '영상 정보 읽기')
+        self.assertIsNone(rz.block_note(rz.BotBlocked()))
+        self.assertEqual(rz.block_note(HttpErr(429, '')), '유튜브 API 429')
+        self.assertEqual(rz.block_note(HttpErr(403, 'rateLimitExceeded')), '유튜브 API rateLimitExceeded')
+        self.assertIsNone(rz.block_note(KeyError('x')))
 
     def test_upload_errors(self):
         self.assertEqual(rz.classify_upload_error(ConnectionResetError()), 'transient')
@@ -202,8 +211,12 @@ class CooldownState(unittest.TestCase):
             self.assertFalse(c.active())
             c.start()
             self.assertTrue(c.active())
+            self.assertIsNone(c.what())
             now[0] += dt.timedelta(hours=24, seconds=1)
             self.assertFalse(c.active())
+            c.start(what='영상 정보 읽기')                     # 어느 요청이 막혔는지도 같이 둔다(다음 실행의 상태 창)
+            self.assertEqual(c.what(), '영상 정보 읽기'); self.assertTrue(c.active())
+            self.assertIsNone(rz.Cooldown(os.path.join(d, 'none.json')).what())
 
 
 class Summary(unittest.TestCase):

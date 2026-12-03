@@ -137,6 +137,21 @@ class Writes(unittest.TestCase):
             wp.cut_clip({'job_id': 'job12345'}, item, channel_of=lambda v: wp.ASSOCIATION_CHANNEL_ID)
             self.assertEqual(seen[1], None)                           # 이미 받은 원본이면 받는 중으로 바꾸지 않는다
 
+    def test_block_notes_which_request(self):
+        import resilience as rz
+        from test_resilience import HttpErr
+        from unittest import mock
+        class Site:
+            def claim(self, youtube_ready): return {'task': TASK}
+        def blocked(task): raise rz.BotBlocked('영상 받기')
+        with mock.patch('builtins.print', lambda *a, **k: None):
+            self.assertEqual(wp.tick(Site(), analyze=blocked), 'stop:bot')
+            self.assertEqual(progress.load(self.path)['stop_note'], '영상 받기')
+            class YT:
+                def upload(self, task): raise HttpErr(429, '')
+            self.assertEqual(wp._youtube_task(YT(), dict(TASK, kind='upload'), check=lambda: True, sleep=lambda s: None), 'stop:bot')
+            self.assertEqual(progress.load(self.path)['stop_note'], '유튜브 API 429')
+
     def test_noop_without_configure(self):
         progress.configure(None)
         progress.update(stage='x'); progress.game('g', job_status='done'); progress.bump('uploads_today')
@@ -158,7 +173,7 @@ class WorkerEnds(unittest.TestCase):
     def tearDown(self):
         progress.configure(None); progress._listeners.clear(); self.dir.cleanup()
 
-    def run_main(self, hello=None, battery_low=False, online=True, on_start=None):
+    def run_main(self, hello=None, battery_low=False, online=True, on_start=None, run_all=None):
         from unittest import mock
         import gc
         w = self.w
@@ -168,10 +183,12 @@ class WorkerEnds(unittest.TestCase):
             def hello(self, *a, **k):
                 if isinstance(hello, BaseException): raise hello
                 return {'uploads_today': 0, 'daily_upload_limit': 90}
+            def pending(self, since): return {'games': []}
         with mock.patch.object(w, 'ROOT', self.dir.name), mock.patch.object(sys, 'argv', self.argv), \
              mock.patch.object(w.watch, 'battery_low', lambda: battery_low), mock.patch.object(w.rz, 'online', lambda: online), \
              mock.patch.object(w.watch, 'keep_awake', lambda: None), mock.patch.object(w, 'notify', lambda *a: None), \
              mock.patch.object(w, 'WorkerClient', Client), mock.patch.object(w, 'youtube_runner', lambda *a: None), \
+             mock.patch.object(w.wp, 'run_all', run_all or (lambda *a, **k: [])), mock.patch.object(w.wp, 'sweep_media', lambda: 0), \
              mock.patch('builtins.print', lambda *a, **k: None):
             try: w.main()
             except (SystemExit, KeyError): pass
@@ -191,6 +208,18 @@ class WorkerEnds(unittest.TestCase):
         self.assertEqual(self.run_main(hello=AuthError('x'))['stop'], {'code': 'auth'})
         self.assertEqual(self.run_main(hello=WorkerError('x'))['stop'], {'code': 'site'})
         self.assertEqual(self.run_main(hello=KeyError('x'))['stop'], {'code': 'error', 'detail': 'KeyError'})
+
+    def test_bot_block_keeps_what_and_until(self):
+        import json
+        def blocked(*a, **k):
+            progress.update(stop_note='영상 정보 읽기'); return ['stop:bot']
+        s = self.run_main(run_all=blocked)
+        cool = json.load(open(os.path.join(self.dir.name, 'state', 'cooldown.json'), encoding='utf-8'))
+        until = dt.datetime.fromisoformat(cool['until']).astimezone().strftime('%m-%d %H:%M')
+        self.assertEqual(cool['what'], '영상 정보 읽기')
+        self.assertEqual(s['stop'], {'code': 'bot', 'detail': f'영상 정보 읽기 · {until}까지'})
+        again = self.run_main(run_all=lambda *a, **k: self.fail('쉬는 동안은 작업을 받지 않는다'))
+        self.assertEqual(again['stop'], s['stop'])                  # 다음 확인 때도 같은 이유와 시각
 
     def test_new_run_clears_old_reason(self):
         self.run_main(battery_low=True)
@@ -261,6 +290,11 @@ class Stops(unittest.TestCase):
         self.assertEqual(f(['stop:upload HttpError']), {'code': 'error', 'detail': 'HttpError'})
         self.assertEqual(f(['skip:upload']), {'code': 'login'})
         self.assertEqual(f(['skip:mystery']), {'code': 'error', 'detail': 'skip:mystery'})
+
+    def test_bot_stop_carries_the_note(self):
+        self.assertEqual(progress.stop_from_results(['stop:bot'], note='영상 받기'), {'code': 'bot', 'detail': '영상 받기'})
+        self.assertEqual(progress.stop_label({'code': 'bot', 'detail': '영상 받기 · 12-04 11:24까지'}),
+                         '유튜브가 요청을 막음 · 영상 받기 · 12-04 11:24까지')
 
     def test_no_stop_means_done_or_more(self):
         f = progress.stop_from_results
@@ -378,6 +412,13 @@ class Screen(unittest.TestCase):
             self.assertIsNone(sw.received({'step': {'folder': '../secrets'}}, root))        # 작업 폴더 이름만 받는다
             self.assertIsNone(sw.received({'step': {'label': 'x', 'frac': 0.1}}, root))
             self.assertIsNone(sw.received({}, root))
+
+    def test_health_dots(self):
+        until = dt.datetime(2026, 12, 4, 2, 24, tzinfo=dt.timezone.utc)
+        dots = {n: (t, c) for n, t, c in sw.health_dots({'인터넷': True, '사이트': False, '유튜브': True, 'cooldown': until})}
+        self.assertEqual(dots['인터넷'], ('● 인터넷', sw.GREEN)); self.assertEqual(dots['사이트'], ('● 사이트', sw.RED))
+        self.assertEqual(dots['유튜브'], ('● 유튜브 막힘', sw.RED))    # 언제까지인지는 이유 줄에 있다(여기 두면 글자가 잘렸다)
+        self.assertEqual(sw.health_dots({})[2], ('유튜브', '● 유튜브', sw.GRAY))
 
     def test_resting_shows_minutes(self):
         s = {'pid': os.getpid(), 'stage': '쉬는 중', 'resume_at': NOW.timestamp() + 150}

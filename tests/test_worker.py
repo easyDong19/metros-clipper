@@ -439,6 +439,24 @@ class MediaCleanup(unittest.TestCase):
         finally:
             m.download, m.analyze, wp.run_alignment, wp.known_sides = old
 
+    def test_channel_asked_once_per_video(self):
+        from unittest import mock
+        calls = []
+        class Done:
+            stdout = wp.ASSOCIATION_CHANNEL_ID + '\n'
+        def run(cmd, **k): calls.append(cmd[-1]); return Done()
+        wp._channels.clear()
+        try:
+            with mock.patch.object(wp.subprocess, 'run', run):
+                for _ in range(27): self.assertEqual(wp.channel_of('VidNew00001'), wp.ASSOCIATION_CHANNEL_ID)   # 클립마다 불러도
+                wp.channel_of('VidNew00002')
+            self.assertEqual([c[-11:] for c in calls], ['VidNew00001', 'VidNew00002'])                          # 영상마다 한 번만 묻는다
+            Done.stdout = ''
+            with mock.patch.object(wp.subprocess, 'run', run):
+                wp.channel_of('VidNew00003'); wp.channel_of('VidNew00003')
+            self.assertEqual(len(calls), 4)                                                                     # 답을 못 받았으면 기억하지 않는다
+        finally: wp._channels.clear()
+
     def test_upload_task_releases_only_when_job_done(self):
         out = self.make('VidOwned003')
         task = {'kind': 'upload', 'job_id': 'job-abcd', 'items': [{'source_video_id': 'VidOwned003'}]}

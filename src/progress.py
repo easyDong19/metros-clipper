@@ -126,7 +126,7 @@ def stop_from_results(results, note=None, full=False):
             return why('login') if r[5:] in ('upload', 'takedown') else why('error', r)
         if not r.startswith('stop:') or r.startswith('stop:sync'): continue
         what = r[5:]
-        if what == 'limit': return why('limit', note)
+        if what in ('limit', 'bot'): return why(what, note)   # 어느 한도·어느 요청인지
         if what in PLAIN_STOPS: return why(what)
         name = what.split(' ', 1)[-1]
         return why('gone') if name == 'VideoGone' else why('error', name)

@@ -79,6 +79,12 @@ def refresh_games(client):
                 progress.game(g['game_id'], job_status=status, uploaded=g['clip_count'])
 
 
+def blocked_detail(cooldown):
+    """유튜브가 막아 쉬는 동안의 이유 줄: 막힌 요청(알면) · 언제까지"""
+    until = cooldown.until().astimezone().strftime('%m-%d %H:%M')
+    return ' · '.join(x for x in (cooldown.what(), f'{until}까지') if x)
+
+
 def take_lock(path):
     """작업기는 한 번에 하나만 돈다. 다른 작업기가 돌고 있으면 None"""
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -181,13 +187,13 @@ def main():
         if cooldown.active():
             until = cooldown.until().astimezone().strftime('%m-%d %H:%M')
             print(f'[작업기] 유튜브가 막아서 {until}까지 쉬어요 (state/cooldown.json을 지우면 바로 해요)', flush=True)
-            return progress.finish('bot', f'{until}까지')
+            return progress.finish('bot', blocked_detail(cooldown))
         if runner is not None:
             try: runner.settle_all()   # 지난 실행이 남긴 올린 영상 기록(중복이면 지운다)
             except Exception as e: print(f'[작업기] 남은 기록 정리는 다음 실행 때: {type(e).__name__}', flush=True)
         results = wp.run_all(client, youtube=runner, pause=lambda: rest(rz.DOWNLOAD_PAUSE, '쉬는 중'))
         full = len(results) >= wp.MAX_TASKS_PER_RUN
-        if 'stop:bot' in results: cooldown.start()
+        if 'stop:bot' in results: cooldown.start(what=progress.load().get('stop_note'))
         if runner is not None and 'stop:bot' not in results:
             changed = any(r.startswith(('upload:', 'takedown:')) for r in results)
             try: results.append(runner.sync(force=changed))
@@ -203,7 +209,9 @@ def main():
         progress.finish('interrupted'); raise
     except Exception as e:  # 예상 못 한 오류도 상태 창에 남긴다(메시지에는 경로가 들어갈 수 있어 종류만)
         progress.finish('error', type(e).__name__); raise
-    progress.finish(**progress.stop_from_results(results, note=progress.load().get('stop_note'), full=full))
+    stop = progress.stop_from_results(results, note=progress.load().get('stop_note'), full=full)
+    if stop['code'] == 'bot' and cooldown.active(): stop['detail'] = blocked_detail(cooldown)   # 언제까지 쉬는지도
+    progress.finish(**stop)
     freed = wp.sweep_media()
     if freed: results.append(f'clean:{freed / 1e9:.1f}GB')
     shown = [r for r in results if r != 'sync:skip']
