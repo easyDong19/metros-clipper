@@ -61,6 +61,19 @@ def once(fn):
     return run
 
 
+START_RETRIES = 10   # 확인(--watch)을 시작할 때 끊기면 다시 해 보는 횟수
+
+
+def nap(secs): time.sleep(secs)
+
+
+def patiently(fn):
+    """확인을 시작할 때의 연결: 끊기면 연결을 기다렸다 다시 한다. 계속 끊기면 rz.Transient.
+    덮개가 닫힌 맥은 예약 시각에 2초쯤만 깨어났다 다시 잠든다. 그 사이에 뜬 작업기는 요청 도중 끊기는데(2026-12-03 18:09),
+    여기서 포기하면 그 확인이 통째로 사라진다. 기다리면 맥이 제대로 깨어났을 때 이어서 한다"""
+    return rz.retrying(fn, check=lambda: rz.online(), sleep=nap, retries=START_RETRIES, say=lambda s: print(s, flush=True))
+
+
 def rest(span, stage=None):
     """쉬는 동안 상태 창에 다시 시작할 시각을 보인다"""
     secs = random.uniform(*span)
@@ -163,16 +176,17 @@ def main():
     if a.watch:   # 건너뛴 까닭도 상태 창에 남긴다
         if watch.battery_low():
             progress.finish('battery'); return print('[작업기] 배터리가 20% 미만이라 다음 확인 때 해요', flush=True)
-        if not rz.online():
-            progress.finish('offline'); return print('[작업기] 인터넷에 닿지 않아 다음 확인 때 해요', flush=True)
         watch.keep_awake()
+        if not rz.wait_online(check=lambda: rz.online(), sleep=nap, say=lambda s: print(s, flush=True)):   # 깨어난 직후면 붙을 때까지
+            progress.finish('offline'); return print('[작업기] 인터넷에 닿지 않아 다음 확인 때 해요', flush=True)
         progress.listen(once(open_status_window))
     client = WorkerClient(env['CLIP_WORKER_URL'], env['CLIP_WORKER_TOKEN'])
-    runner = youtube_runner(env, client, client_secret)
-    if runner is None:
-        print(f'[작업기] {LOGIN_HINT} · 지금은 분석만 해요', flush=True); notify(LOGIN_HINT)
+    start = patiently if a.watch else (lambda fn: fn())   # 손으로 돌릴 때는 기다리지 않고 바로 알린다
     try:
-        hello = client.hello(wp.WORKER_VERSION, youtube_ready=runner is not None)
+        runner = start(lambda: youtube_runner(env, client, client_secret))
+        if runner is None:
+            print(f'[작업기] {LOGIN_HINT} · 지금은 분석만 해요', flush=True); notify(LOGIN_HINT)
+        hello = start(lambda: client.hello(wp.WORKER_VERSION, youtube_ready=runner is not None))
         print(f"[작업기] 연결됨 · 오늘 올린 클립 {hello['uploads_today']}/{hello['daily_upload_limit']}", flush=True)
         progress.update(uploads_today=hello['uploads_today'], daily_limit=hello['daily_upload_limit'])
         if a.watch:
@@ -205,6 +219,8 @@ def main():
         progress.finish('auth')
         if a.watch: notify('작업기를 확인해 주세요: 토큰이나 버전이 맞지 않아요')
         sys.exit(f'[작업기] {e}')
+    except rz.Transient:
+        progress.finish('offline'); return print('[작업기] 사이트에 닿지 않아 다음 확인 때 해요', flush=True)
     except WorkerError as e:
         progress.finish('site')
         sys.exit(f'[작업기] {e} · 잠시 뒤 다시 실행해 주세요')
