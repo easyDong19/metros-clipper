@@ -46,12 +46,23 @@ class VideoGone(WorkerStop):
     code = 'video_unavailable'
 
 
+ytdlp_gap = None   # yt-dlp 호출 사이 간격(rz.Spacer). 작업기가 켠다(tools/worker.py), 없으면 바로 부른다
+
+
 def _yt(fn, what=''):
     """yt-dlp를 부르는 일을 하고, 실패를 끊김(Transient)·막힘(BotBlocked)·영상 없음(VideoGone)으로 바꾼다.
     what은 요청 이름이다. 나간 요청은 기록하고(reqlog), 막혔으면 그 이름을 들고 올린다"""
     def why(e):
         if isinstance(e, subprocess.TimeoutExpired): return {'why': 'timeout'}
         return rz.ytdlp_detail(e) if _is_ytdlp(e) else {}
+    gap = ytdlp_gap
+    if gap: gap.wait()
+    try: return _yt_call(fn, what, why)
+    finally:
+        if gap: gap.done()
+
+
+def _yt_call(fn, what, why):
     try: return reqlog.call('ytdlp', what, fn, why=why)
     except subprocess.TimeoutExpired: raise rz.Transient() from None
     except subprocess.CalledProcessError as e:
@@ -193,7 +204,7 @@ def cut_clip(task, item, channel_of=channel_of):
     out = video_dir(vid); os.makedirs(os.path.join(out, 'clips'), exist_ok=True)
     receiving = not os.path.exists(os.path.join(out, MEDIA[1]))
     if receiving: progress.step(GETTING, folder=os.path.basename(out))
-    try: _, src = _yt(lambda: m.download(f'https://www.youtube.com/watch?v={vid}', out, need_src=True), what=RECEIVING)
+    try: _, src = _yt(lambda: m.download(f'https://www.youtube.com/watch?v={vid}', out, need_src=True, need_ana=False), what=RECEIVING)
     finally:
         if receiving: progress.step(None)   # 받고 나면 막대는 올린 클립 수로 돌아간다
     path = os.path.join(out, 'clips', f"{task['job_id'][:8]}_pa{item['pa_no']:03d}.mp4")

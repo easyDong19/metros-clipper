@@ -120,9 +120,10 @@ def youtube_runner(env, client, client_secret):
     creds = credentials(env.get('YOUTUBE_REFRESH_TOKEN'), client_secret)
     if creds is None: return None
     state = os.path.join(ROOT, 'state')
-    yt = YouTube(build_service(creds), QuotaLedger(os.path.join(state, 'quota.json')))
+    yt = YouTube(build_service(creds), QuotaLedger(os.path.join(state, 'quota.json')), spacer=rz.Spacer(rz.API_GAP))
     return UploadRunner(client, yt, wp.cut_clip, UploadState(os.path.join(state, 'uploads.json')),
-                        sync_state_path=os.path.join(state, 'sync.json'), pause=lambda: rest(rz.UPLOAD_PAUSE))
+                        sync_state_path=os.path.join(state, 'sync.json'), pause=lambda: rest(rz.UPLOAD_PAUSE),
+                        playlist_pause=lambda: rest(rz.PLAYLIST_PAUSE))
 
 
 def main():
@@ -223,5 +224,6 @@ def main():
 
 
 if __name__ == '__main__':
+    wp.ytdlp_gap = rz.Spacer(rz.YTDLP_GAP)   # yt-dlp 호출 사이를 띄운다(실제 실행에서만. 테스트는 main()을 바로 불러 기다리지 않는다)
     try: main()
     except KeyboardInterrupt: sys.exit('[작업기] 멈췄어요. 다시 실행하면 이어서 해요')

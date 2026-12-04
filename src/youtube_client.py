@@ -80,14 +80,18 @@ def _not_found(e):
 
 
 class YouTube:
-    def __init__(self, service, ledger, media=_media):
+    def __init__(self, service, ledger, media=_media, spacer=None):
         self.s, self.ledger, self.media = service, ledger, media
+        self.spacer = spacer   # 요청 사이 간격(rz.Spacer). 없으면 바로 보낸다(테스트·단발 호출)
 
     def _send(self, what, fn):
-        """요청 하나를 보내고 기록한다(reqlog). 실패하면 어느 요청이었는지 오류에 붙여 올린다"""
+        """요청 하나를 앞 요청과 띄워 보내고 기록한다(reqlog). 실패하면 어느 요청이었는지 오류에 붙여 올린다"""
+        if self.spacer: self.spacer.wait()
         try: return reqlog.call('api', what, fn, why=rz.http_detail)
         except Exception as e:
             e.what = what; raise
+        finally:
+            if self.spacer: self.spacer.done()
 
     def _run(self, what, request, cost=0, uploads=0):
         self.ledger.check(units=cost, uploads=uploads)
