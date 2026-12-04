@@ -174,21 +174,33 @@ class WorkerEnds(unittest.TestCase):
     def tearDown(self):
         progress.configure(None); progress._listeners.clear(); self.dir.cleanup()
 
-    def run_main(self, hello=None, battery_low=False, online=True, on_start=None, run_all=None):
+    def run_main(self, hello=None, battery_low=False, online=True, on_start=None, run_all=None, cuts=0, runner_cuts=0, argv=None):
+        """cuts·runner_cuts: 사이트 인사·유튜브 로그인 확인이 처음 몇 번 끊기는지. online은 값 하나나 차례로 돌려줄 목록"""
         from unittest import mock
+        from clip_worker_client import ServerError
         import gc
         w = self.w
+        seen = self.seen = {'hello': 0, 'runner': 0, 'naps': []}
+        answers = list(online) if isinstance(online, list) else None
+        class TransportError(Exception): pass      # google.auth의 연결 오류와 같은 이름
         class Client:
             def __init__(self, *a):
                 if on_start: on_start(progress.load())     # 시작 직후의 상태
             def hello(self, *a, **k):
+                seen['hello'] += 1
+                if seen['hello'] <= cuts: raise ServerError('clip-worker hello 연결 실패: RemoteDisconnected')
                 if isinstance(hello, BaseException): raise hello
                 return {'uploads_today': 0, 'daily_upload_limit': 90}
             def pending(self, since): return {'games': []}
-        with mock.patch.object(w, 'ROOT', self.dir.name), mock.patch.object(sys, 'argv', self.argv), \
-             mock.patch.object(w.watch, 'battery_low', lambda: battery_low), mock.patch.object(w.rz, 'online', lambda: online), \
+        def fake_runner(*a):
+            seen['runner'] += 1
+            if seen['runner'] <= runner_cuts: raise TransportError('cut')
+        def is_online(): return (answers.pop(0) if len(answers) > 1 else answers[0]) if answers else online
+        with mock.patch.object(w, 'ROOT', self.dir.name), mock.patch.object(sys, 'argv', argv or self.argv), \
+             mock.patch.object(w.watch, 'battery_low', lambda: battery_low), mock.patch.object(w.rz, 'online', is_online), \
+             mock.patch.object(w, 'nap', seen['naps'].append, create=True), \
              mock.patch.object(w.watch, 'keep_awake', lambda: None), mock.patch.object(w, 'notify', lambda *a: None), \
-             mock.patch.object(w, 'WorkerClient', Client), mock.patch.object(w, 'youtube_runner', lambda *a: None), \
+             mock.patch.object(w, 'WorkerClient', Client), mock.patch.object(w, 'youtube_runner', fake_runner), \
              mock.patch.object(w.wp, 'run_all', run_all or (lambda *a, **k: [])), mock.patch.object(w.wp, 'sweep_media', lambda: 0), \
              mock.patch('builtins.print', lambda *a, **k: None):
             try: w.main()
@@ -203,6 +215,31 @@ class WorkerEnds(unittest.TestCase):
         self.assertEqual(s['stop'], {'code': 'battery'}); self.assertTrue(s['finished_at'])
         self.assertEqual(s['next_check'], self.w.watch.next_check(s['started_at']))   # 정해진 시각(잠들어도 밀리지 않는다)
         self.assertEqual(self.run_main(online=False)['stop'], {'code': 'offline'})
+
+    def test_start_survives_a_cut_connection(self):
+        """덮개가 닫힌 맥이 2초만 깨어난 사이에 떠서 인사 도중 다시 잠들면 연결이 끊긴다(12/3 18:09 · 12/4 0:14).
+        그 확인을 버리지 않고 연결을 기다렸다 다시 인사한다"""
+        s = self.run_main(cuts=2)
+        self.assertEqual(s['stop']['code'], 'done')
+        self.assertEqual(self.seen['hello'], 3)
+        self.assertEqual(len(self.seen['naps']), 2)                        # 끊길 때마다 잠깐 쉬고 다시
+        self.assertEqual(self.run_main(runner_cuts=1)['stop']['code'], 'done')   # 유튜브 로그인 확인이 끊겨도 같다
+        self.assertEqual(self.seen['runner'], 2)
+
+    def test_start_waits_for_the_connection(self):
+        s = self.run_main(online=[False, False, True])                     # 깨어난 직후 아직 인터넷이 안 붙음
+        self.assertEqual(s['stop']['code'], 'done')
+        self.assertEqual(len(self.seen['naps']), 2)
+
+    def test_start_gives_up_as_offline_when_it_keeps_cutting(self):
+        s = self.run_main(cuts=999)
+        self.assertEqual(s['stop'], {'code': 'offline'})                   # 사이트 오류(빨강)가 아니라 끊김(회색)
+        self.assertEqual(self.seen['hello'], self.w.START_RETRIES)
+
+    def test_manual_run_fails_at_once(self):
+        argv = [a for a in self.argv if a != '--watch']                    # 손으로 돌릴 때는 기다리지 않고 바로 알린다
+        self.assertEqual(self.run_main(cuts=1, argv=argv)['stop'], {'code': 'site'})
+        self.assertEqual(self.seen['hello'], 1)
 
     def test_errors_leave_a_reason(self):
         from clip_worker_client import AuthError, WorkerError
