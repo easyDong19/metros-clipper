@@ -275,6 +275,33 @@ class WorkerEnds(unittest.TestCase):
         again = self.run_main(run_all=lambda *a, **k: self.fail('쉬는 동안은 작업을 받지 않는다'))
         self.assertEqual(again['stop'], s['stop'])                  # 다음 확인 때도 같은 이유와 시각
 
+    def test_channel_limit_rests_until_a_slot_opens(self):
+        """채널 업로드 한도(24시간에 100개쯤, 12/4 17:32)에 닿으면 가장 오래된 업로드가 24시간을 넘길 때까지 쉰다.
+        쉬는 동안에는 확인 때마다 거절당할 요청을 보내지 않는다"""
+        import json, time
+        state = os.path.join(self.dir.name, 'state')
+        first = time.time() - 6 * 3600
+        def refused(*a, **k):
+            with open(os.path.join(state, 'requests.jsonl'), 'a', encoding='utf-8') as f:
+                f.write(json.dumps({'t': first, 'kind': 'api', 'what': 'videos.insert', 'ok': True}) + '\n')
+            progress.update(stop_note='uploadLimitExceeded'); return ['upload:11/28', 'stop:limit']
+        s = self.run_main(run_all=refused)
+        rest = json.load(open(os.path.join(state, 'upload_rest.json'), encoding='utf-8'))
+        opens = dt.datetime.fromisoformat(rest['until'])
+        self.assertAlmostEqual(opens.timestamp(), first + 24 * 3600, delta=1)
+        until = opens.astimezone().strftime('%m-%d %H:%M')
+        self.assertEqual(s['stop'], {'code': 'limit', 'detail': 'uploadLimitExceeded', 'until': until})
+        self.assertEqual(dict(sw.lines(s, NOW))['이유'], f'유튜브 채널 업로드 한도 · {until}까지')
+        again = self.run_main(run_all=lambda *a, **k: self.fail('쉬는 동안은 작업을 받지 않는다'))
+        self.assertEqual(again['stop'], s['stop'])                  # 다음 확인 때도 같은 이유와 시각
+
+    def test_api_quota_limit_does_not_start_the_channel_rest(self):
+        def out(*a, **k):
+            progress.update(stop_note='quotaExceeded'); return ['stop:limit']
+        s = self.run_main(run_all=out)
+        self.assertEqual(s['stop'], {'code': 'limit', 'detail': 'quotaExceeded'})   # 태평양 자정에 풀린다. 다음 확인 때 잇는다
+        self.assertFalse(os.path.exists(os.path.join(self.dir.name, 'state', 'upload_rest.json')))
+
     def test_new_run_clears_old_reason(self):
         self.run_main(battery_low=True)
         seen = {}
@@ -380,7 +407,7 @@ class Stops(unittest.TestCase):
 
 class Screen(unittest.TestCase):
     def test_limit_stop_rests_with_reason(self):
-        last = dt.datetime(2026, 12, 2, 21, 47).timestamp()
+        last = dt.datetime(2026, 12, 1, 21, 47).timestamp()
         s = {'pid': 999999, 'finished_at': last, 'next_check': NOW.timestamp() + 3600, 'games': {},
              'stop': {'code': 'limit', 'detail': 'uploadLimitExceeded'}}
         got = sw.lines(s, NOW, scheduled=True)
@@ -390,7 +417,7 @@ class Screen(unittest.TestCase):
         self.assertEqual(sw.tone(s, NOW, scheduled=True), 'rest')
 
     def test_problem_stop_is_red(self):
-        last = dt.datetime(2026, 12, 2, 21, 47).timestamp()
+        last = dt.datetime(2026, 12, 1, 21, 47).timestamp()
         s = {'pid': 999999, 'finished_at': last, 'next_check': NOW.timestamp() + 3600, 'stop': {'code': 'auth'}}
         got = dict(sw.lines(s, NOW, scheduled=True))
         self.assertEqual((got['지금'], got['이유']), ('멈춤 · 21:47부터', '토큰이나 버전이 안 맞음'))
@@ -405,7 +432,7 @@ class Screen(unittest.TestCase):
         self.assertEqual(sw.tone(s, NOW), 'stop')
 
     def test_schedule_off_and_missed_check(self):
-        last = dt.datetime(2026, 12, 2, 21, 47).timestamp()
+        last = dt.datetime(2026, 12, 1, 21, 47).timestamp()
         s = {'pid': 999999, 'finished_at': last, 'next_check': NOW.timestamp() + 3600, 'stop': {'code': 'done'}}
         off = dict(sw.lines(s, NOW, scheduled=False))
         self.assertEqual((off['지금'], off['다음']), ('멈춤 · 21:47부터', '예약 꺼짐'))   # 점이 빨가면 글자도 멈춤
@@ -417,6 +444,17 @@ class Screen(unittest.TestCase):
         self.assertEqual(sw.tone(missed, NOW, scheduled=True), 'stop')
         late = dict(s, next_check=NOW.timestamp() - 120)                # 몇 분 늦는 건 놓친 게 아니다
         self.assertEqual(sw.tone(late, NOW, scheduled=True), 'rest')
+
+    def test_a_run_that_ends_after_a_check_time_did_not_miss_it(self):
+        """10:42에 시작해 17:32에 끝난 실행(12/4): 12:00 확인은 도는 중이라 건너뛴 것이고 다음 확인은 18:00이다"""
+        at = lambda h, m: dt.datetime(2026, 12, 4, h, m)
+        s = {'pid': 999999, 'started_at': at(10, 42).timestamp(), 'finished_at': at(17, 32).timestamp(),
+             'next_check': at(12, 0).timestamp(), 'stop': {'code': 'limit', 'detail': 'uploadLimitExceeded'}}
+        got = dict(sw.lines(s, at(17, 33).astimezone(), scheduled=True))
+        self.assertEqual((got['지금'], got['다음']), ('쉬는 중 · 17:32부터', '18:00 확인'))
+        self.assertEqual(sw.tone(s, at(17, 33).astimezone(), scheduled=True), 'rest')
+        late = dict(sw.lines(s, at(18, 20).astimezone(), scheduled=True))      # 18:00 확인이 안 돌았으면 그때 놓친 것
+        self.assertEqual((late['지금'], late['다음']), ('멈춤 · 17:32부터', '18:00 확인을 놓침'))
 
     def test_never_ran(self):
         self.assertEqual(sw.lines({}, NOW), [('지금', '쉬는 중')])

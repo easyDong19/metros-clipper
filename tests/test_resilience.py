@@ -219,6 +219,32 @@ class CooldownState(unittest.TestCase):
             self.assertIsNone(rz.Cooldown(os.path.join(d, 'none.json')).what())
 
 
+class UploadSlot(unittest.TestCase):
+    """채널 업로드 한도에 닿은 뒤 다시 올려 볼 시각(한도가 24시간 단위로 풀린다고 보고 잡는다)"""
+
+    def test_when_the_oldest_upload_of_the_last_day_turns_24h(self):
+        now = dt.datetime(2026, 12, 4, 8, 32, tzinfo=dt.timezone.utc)        # KST 17:32
+        ago = lambda h: now.timestamp() - h * 3600
+        rows = [{'t': ago(30), 'what': 'videos.insert', 'ok': True},           # 24시간이 지난 것은 이미 빠졌다
+                {'t': ago(8), 'what': 'playlists.insert', 'ok': True},         # 다른 요청은 세지 않는다
+                {'t': ago(7), 'what': 'videos.insert', 'ok': False},           # 실패한 올리기도
+                {'t': ago(6.5), 'what': 'videos.insert', 'ok': True},
+                {'t': ago(1), 'what': 'videos.insert', 'ok': True},
+                {'t': ago(0), 'what': 'videos.insert', 'ok': False, 'reason': 'uploadLimitExceeded'}]
+        self.assertEqual(rz.upload_slot_at(rows, now), now + dt.timedelta(hours=17.5))
+
+    def test_a_day_later_without_records(self):
+        now = dt.datetime(2026, 12, 4, 8, 32, tzinfo=dt.timezone.utc)
+        self.assertEqual(rz.upload_slot_at([], now), now + dt.timedelta(hours=24))
+
+    def test_cooldown_can_end_at_a_given_time(self):
+        now = dt.datetime(2026, 12, 4, 8, 32, tzinfo=dt.timezone.utc)
+        with tempfile.TemporaryDirectory() as d:
+            c = rz.Cooldown(os.path.join(d, 'upload_rest.json'), now=lambda: now)
+            c.start(until=now + dt.timedelta(hours=17.5), what='uploadLimitExceeded')
+            self.assertEqual(c.until(), now + dt.timedelta(hours=17.5)); self.assertTrue(c.active())
+
+
 class Summary(unittest.TestCase):
     def test_messages(self):
         import importlib.util
@@ -227,6 +253,7 @@ class Summary(unittest.TestCase):
         self.assertIn('24시간', w.watch_summary(['stop:bot']))
         self.assertIn('yt-dlp', w.watch_summary(['stop:download']))
         self.assertIn('한도', w.watch_summary(['upload:40/40', 'stop:limit']))
+        self.assertIn('12-05 10:54부터', w.watch_summary(['stop:limit'], rest_until='12-05 10:54'))   # 채널 한도는 언제부터인지
         self.assertIsNone(w.watch_summary(['stop:offline']))              # 끊김은 조용히 다음 확인 때 잇는다
 
 

@@ -194,12 +194,29 @@ class Cooldown:
     def active(self):
         u = self.until(); return u is not None and self.now() < u
 
-    def start(self, hours=COOLDOWN_HOURS, what=None):
+    def start(self, hours=COOLDOWN_HOURS, what=None, until=None):
+        """until을 주면 그 시각까지, 없으면 hours 뒤까지 쉰다"""
         os.makedirs(os.path.dirname(self.path) or '.', exist_ok=True)
-        until = self.now() + dt.timedelta(hours=hours)
+        until = until or self.now() + dt.timedelta(hours=hours)
         with open(self.path, 'w', encoding='utf-8') as f:
             json.dump({'until': until.isoformat(), **({'what': what} if what else {})}, f, ensure_ascii=False)
         return until
+
+
+# 채널 업로드 한도: API 할당량(quota.py)과 별개고 유튜브가 숫자를 밝히지 않는다. 2026-12-04에 24시간 101개를 올린 뒤 거절됐다
+CHANNEL_LIMIT = 'uploadLimitExceeded'
+UPLOAD_WINDOW_HOURS = 24
+
+
+def upload_slot_at(rows, now=None):
+    """채널 업로드 한도에 닿았을 때 다시 올려 볼 시각: 지난 24시간에 올린 클립 중 가장 오래된 것이 24시간을 넘기는 때.
+    한도가 24시간 단위로 풀린다고 보고 잡는다(추정). 그 전에는 올려도 거절되니 요청을 보내지 않는다. 기록이 없으면 24시간 뒤.
+    rows는 요청 기록(reqlog.rows())"""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    since = now.timestamp() - UPLOAD_WINDOW_HOURS * 3600
+    ups = [r['t'] for r in rows if r.get('what') == 'videos.insert' and r.get('ok') and r['t'] >= since]
+    first = dt.datetime.fromtimestamp(min(ups), dt.timezone.utc) if ups else now
+    return first + dt.timedelta(hours=UPLOAD_WINDOW_HOURS)
 
 
 def ytdlp_kind(e):
