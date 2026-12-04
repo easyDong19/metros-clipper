@@ -1,10 +1,12 @@
 """작업기 진행 상태 (state/status.json) — 상태 창(tools/status_window.py)이 읽는다.
 
-작업기가 단계마다 적는다: 지금 하는 일(stage·detail), 그 안에서 얼마나 왔는지(step), 오늘 올린 수, 경기별 작업 상태.
+작업기가 단계마다 적는다: 지금 하는 일(stage·detail), 그 안에서 얼마나 왔는지(step), 오늘 올린 수(uploads_today와 그 할당량 날짜 uploads_day), 경기별 작업 상태.
 실행이 끝나면 왜 끝났는지(stop: code·detail)를 적는다. 상태 창이 "쉬는 중"과 "멈춤"을 가르고 이유를 보여 준다.
 configure()를 부르지 않으면 아무것도 적지 않는다(테스트·단발 함수 호출).
 """
 import datetime as dt, json, math, os, time
+
+from quota import PACIFIC
 
 _path = None
 _step = None        # 마지막으로 적은 step(같은 값이면 파일을 다시 쓰지 않는다)
@@ -155,9 +157,29 @@ def finish(code, detail=None):
            stop={'code': code, 'detail': detail} if detail else {'code': code})
 
 
-def bump(key, by=1):
+def quota_day(now=None):
+    """유튜브 할당량 날짜(태평양 시간, quota.py와 같은 기준). 한국 시간으로는 겨울 17시·여름 16시에 바뀐다"""
+    return (now or dt.datetime.now(dt.timezone.utc)).astimezone(PACIFIC).date().isoformat()
+
+
+def uploads_today(s, now=None):
+    """오늘(할당량 날짜) 올린 클립 수. 적어 둔 날짜가 지났으면 0(날짜를 안 적던 옛 상태 파일은 적힌 대로)"""
+    day = s.get('uploads_day')
+    if day and day != quota_day(now): return 0
+    return s.get('uploads_today') or 0
+
+
+def set_uploads(count, limit, now=None):
+    """사이트가 알려 준 오늘 올린 수와 하루 한도를 적는다(어느 할당량 날짜의 수인지도)"""
+    update(uploads_today=count, daily_limit=limit, uploads_day=quota_day(now))
+
+
+def count_upload(now=None):
+    """클립 하나를 올렸다. 할당량 날짜가 바뀌었으면 1부터 다시 센다"""
     if not _path: return
-    data = load(); data[key] = (data.get(key) or 0) + by; data['updated_at'] = time.time(); _save(data)
+    data = load()
+    data['uploads_today'] = uploads_today(data, now) + 1; data['uploads_day'] = quota_day(now)
+    data['updated_at'] = time.time(); _save(data)
 
 
 def describe(g):

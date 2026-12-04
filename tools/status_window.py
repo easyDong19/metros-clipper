@@ -140,11 +140,12 @@ def lines(s, now, scheduled=None, received=None):
     bar = progress_bar(s, received)
     if bar: out.append(('진행', bar[0]))
     if why: out.append(('이유', why))
-    if s.get('daily_limit'): out.append(('오늘', f"올린 클립 {s.get('uploads_today', 0)}/{s['daily_limit']}"))
+    today = progress.uploads_today(s, now)   # 할당량 날짜가 바뀌었으면 0부터
+    if s.get('daily_limit'): out.append(('오늘', f"올린 클립 {today}/{s['daily_limit']}"))
     if games:
         done = sum(g.get('job_status') in progress.DONE for g in games.values())
         left = progress.remaining_clips(games)
-        end = progress.eta(games, s.get('uploads_today', 0), now)
+        end = progress.eta(games, today, now)
         total = f'경기 {done}/{len(games)} 끝'
         if left: total += f' · 클립 약 {left}개 남음' + (f' · {end.month}/{end.day}쯤 끝나요' if end else '')
         out.append(('전체', total))

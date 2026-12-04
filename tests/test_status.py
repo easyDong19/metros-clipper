@@ -14,6 +14,8 @@ import worker_pipeline as wp  # noqa: E402
 from test_worker import TASK  # noqa: E402
 
 NOW = dt.datetime(2026, 12, 2, 6, 0, tzinfo=dt.timezone.utc)   # KST 15:00
+BEFORE_RESET = dt.datetime(2026, 12, 4, 7, 59, tzinfo=dt.timezone.utc)   # KST 16:59 = 태평양 12/3 23:59
+AFTER_RESET = dt.datetime(2026, 12, 4, 8, 3, tzinfo=dt.timezone.utc)     # KST 17:03 = 태평양 12/4 00:03
 
 
 def games(*rows):
@@ -155,8 +157,18 @@ class Writes(unittest.TestCase):
 
     def test_noop_without_configure(self):
         progress.configure(None)
-        progress.update(stage='x'); progress.game('g', job_status='done'); progress.bump('uploads_today')
+        progress.update(stage='x'); progress.game('g', job_status='done'); progress.count_upload()
         self.assertFalse(os.path.exists(self.path))
+
+    def test_upload_count_restarts_on_a_new_quota_day(self):
+        """한 실행이 한국 17시(태평양 자정)를 넘겨 이어서 올리면 91/90이 아니라 1/90부터 센다(12/4)"""
+        progress.set_uploads(89, 90, now=BEFORE_RESET)
+        self.assertEqual(progress.load(self.path)['uploads_day'], '2026-12-03')
+        progress.count_upload(now=BEFORE_RESET)
+        self.assertEqual(progress.load(self.path)['uploads_today'], 90)
+        progress.count_upload(now=AFTER_RESET)
+        s = progress.load(self.path)
+        self.assertEqual((s['uploads_today'], s['uploads_day'], s['daily_limit']), (1, '2026-12-04', 90))
 
 
 class WorkerEnds(unittest.TestCase):
@@ -209,6 +221,10 @@ class WorkerEnds(unittest.TestCase):
         if isinstance(hello, BaseException): hello.__traceback__ = None
         gc.collect()
         return progress.load(os.path.join(self.dir.name, 'state', 'status.json'))
+
+    def test_hello_records_the_quota_day_of_the_count(self):
+        s = self.run_main()
+        self.assertEqual((s['uploads_today'], s['daily_limit'], s['uploads_day']), (0, 90, progress.quota_day()))
 
     def test_skips_leave_a_reason(self):
         s = self.run_main(battery_low=True)
@@ -415,6 +431,15 @@ class Screen(unittest.TestCase):
         self.assertEqual(got['전체'], '경기 0/18 끝 · 클립 약 504개 남음 · 12/7쯤 끝나요')
         self.assertNotIn('다음', got); self.assertNotIn('이유', got)
         self.assertEqual(sw.tone(s, NOW), 'run')
+
+    def test_upload_count_resets_at_quota_midnight(self):
+        """하루 한도는 태평양 자정(한국 17시)에 초기화된다. 그 뒤에도 90/90으로 남으면 다 찼는데 또 받는 걸로 보인다(12/4)"""
+        s = {'pid': os.getpid(), 'stage': '분석 중', 'uploads_today': 90, 'daily_limit': 90, 'uploads_day': '2026-12-03',
+             'games': {'g': {'job_status': 'uploading', 'planned': 29, 'uploaded': 0}}}
+        before, after = dict(sw.lines(s, BEFORE_RESET)), dict(sw.lines(s, AFTER_RESET))
+        self.assertEqual((before['오늘'], after['오늘']), ('올린 클립 90/90', '올린 클립 0/90'))
+        self.assertEqual(before['전체'], '경기 0/1 끝 · 클립 약 29개 남음 · 12/5쯤 끝나요')   # 오늘 몫을 다 씀
+        self.assertEqual(after['전체'], '경기 0/1 끝 · 클립 약 29개 남음 · 12/4쯤 끝나요')    # 새 몫 90개
 
     def test_analysis_shows_progress_bar(self):
         s = {'pid': os.getpid(), 'stage': '분석 중', 'detail': '2/21 B조 vs MBC청룡', 'step': {'label': '타자 찾는 중', 'frac': 0.42}}

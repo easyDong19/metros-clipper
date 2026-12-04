@@ -188,7 +188,7 @@ def main():
             print(f'[작업기] {LOGIN_HINT} · 지금은 분석만 해요', flush=True); notify(LOGIN_HINT)
         hello = start(lambda: client.hello(wp.WORKER_VERSION, youtube_ready=runner is not None))
         print(f"[작업기] 연결됨 · 오늘 올린 클립 {hello['uploads_today']}/{hello['daily_upload_limit']}", flush=True)
-        progress.update(uploads_today=hello['uploads_today'], daily_limit=hello['daily_upload_limit'])
+        progress.set_uploads(hello['uploads_today'], hello['daily_upload_limit'])
         if a.watch:
             made = watch.check(client, os.path.join(ROOT, 'state', 'watch.json'), watch.ask_dialog, notify,
                                watch.now_utc(), say=lambda s: print(s, flush=True))
