@@ -11,6 +11,7 @@ import datetime as dt, json, os, re, subprocess, sys, threading, time, urllib.er
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'src'))
 import progress  # noqa: E402
+import watch  # noqa: E402
 
 STATE = os.path.join(ROOT, 'state')
 STATUS = os.path.join(STATE, 'status.json')
@@ -76,8 +77,17 @@ def died(s):
     return bool(s.get('pid')) and not s.get('finished_at') and not alive(s.get('pid'))
 
 
+def next_due(s):
+    """다음 확인 시각. 작업기는 시작할 때 다음 확인을 적는데, 그 시각을 넘겨 끝났으면 끝난 뒤의 첫 확인이다
+    (도는 중에는 launchd가 새로 띄우지 않는다)"""
+    due = s.get('next_check')
+    if due and (s.get('finished_at') or 0) > due: due = watch.next_check(s['finished_at'])
+    return due
+
+
 def missed(s, now):
-    return bool(s.get('next_check')) and s['next_check'] + MISSED_AFTER < now.timestamp()
+    due = next_due(s)
+    return bool(due) and due + MISSED_AFTER < now.timestamp()
 
 
 def received(s, root=ROOT):
@@ -151,8 +161,8 @@ def lines(s, now, scheduled=None, received=None):
         out.append(('전체', total))
     if not running(s):
         if scheduled is False: out.append(('다음', '예약 꺼짐'))
-        elif missed(s, now): out.append(('다음', f"{hm(s['next_check'])} 확인을 놓침"))
-        elif s.get('next_check'): out.append(('다음', f"{hm(s['next_check'])} 확인"))
+        elif missed(s, now): out.append(('다음', f"{hm(next_due(s))} 확인을 놓침"))
+        elif next_due(s): out.append(('다음', f"{hm(next_due(s))} 확인"))
     return out
 
 

@@ -141,7 +141,8 @@ def stop_label(stop):
     """끝난 까닭 → 상태 창 문구. 없으면 None"""
     if not stop: return None
     code, detail = stop.get('code'), stop.get('detail')
-    if code == 'limit': return LIMITS.get(detail, STOPS['limit'][0])
+    if code == 'limit':   # 채널 한도는 언제까지 쉬는지도(API 할당량은 다음 확인 때 잇는다)
+        return LIMITS.get(detail, STOPS['limit'][0]) + (f" · {stop['until']}까지" if stop.get('until') else '')
     text = STOPS.get(code, (code, True))[0]
     return f'{text} · {detail}' if detail else text
 
@@ -151,10 +152,10 @@ def needs_look(stop):
     return bool(stop) and STOPS.get(stop.get('code'), (None, True))[1]
 
 
-def finish(code, detail=None):
-    """실행이 끝났다: 끝난 시각과 까닭을 적는다"""
-    update(finished_at=time.time(), stage='끝', detail=None, current_game=None, resume_at=None, step=None,
-           stop={'code': code, 'detail': detail} if detail else {'code': code})
+def finish(code, detail=None, until=None):
+    """실행이 끝났다: 끝난 시각과 까닭을 적는다. until은 그 까닭으로 언제까지 쉬는지(보여 줄 글자)"""
+    stop = {'code': code, **({'detail': detail} if detail else {}), **({'until': until} if until else {})}
+    update(finished_at=time.time(), stage='끝', detail=None, current_game=None, resume_at=None, step=None, stop=stop)
 
 
 def quota_day(now=None):

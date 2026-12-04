@@ -99,6 +99,10 @@ def blocked_detail(cooldown):
     return ' · '.join(x for x in (cooldown.what(), f'{until}까지') if x)
 
 
+def local_time(when):
+    return when.astimezone().strftime('%m-%d %H:%M')
+
+
 def take_lock(path):
     """작업기는 한 번에 하나만 돈다. 다른 작업기가 돌고 있으면 None"""
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -109,13 +113,14 @@ def take_lock(path):
     return f
 
 
-def watch_summary(results):
-    """확인 모드가 끝날 때 띄울 알림 문구(없으면 None)"""
+def watch_summary(results, rest_until=None):
+    """확인 모드가 끝날 때 띄울 알림 문구(없으면 None). rest_until은 채널 업로드 한도로 올리기를 쉬는 시각"""
     ups = [r.split(':', 1)[1] for r in results if r.startswith('upload:')]
     fails = sum(r in ('fail', 'rejected') for r in results)
     parts = []
     if ups: parts.append(f"클립을 올렸어요 {', '.join(ups)}")
-    if 'stop:quota' in results or 'stop:limit' in results: parts.append('오늘 한도라 다음 확인 때 이어서 올려요')
+    if rest_until: parts.append(f'유튜브 채널 한도라 {rest_until}부터 이어서 올려요')
+    elif 'stop:quota' in results or 'stop:limit' in results: parts.append('오늘 한도라 다음 확인 때 이어서 올려요')
     if 'stop:bot' in results: parts.append('유튜브가 요청을 잠시 막아서 24시간 쉬고 이어서 해요')
     if 'stop:download' in results:
         parts.append('영상을 받지 못해 다음 확인 때 다시 해요. 계속되면 yt-dlp를 업데이트해 주세요')
@@ -205,12 +210,19 @@ def main():
             until = cooldown.until().astimezone().strftime('%m-%d %H:%M')
             print(f'[작업기] 유튜브가 막아서 {until}까지 쉬어요 (state/cooldown.json을 지우면 바로 해요)', flush=True)
             return progress.finish('bot', blocked_detail(cooldown))
+        upload_rest = rz.Cooldown(os.path.join(ROOT, 'state', 'upload_rest.json'))   # 채널 업로드 한도에 닿은 뒤
+        if upload_rest.active():   # 자리가 나기 전에는 올려도 거절된다. 확인 때마다 거절당할 요청을 보내지 않는다
+            until = local_time(upload_rest.until())
+            print(f'[작업기] 유튜브 채널 업로드 한도라 {until}까지 쉬어요 (state/upload_rest.json을 지우면 바로 해요)', flush=True)
+            return progress.finish('limit', upload_rest.what(), until=until)
         if runner is not None:
             try: runner.settle_all()   # 지난 실행이 남긴 올린 영상 기록(중복이면 지운다)
             except Exception as e: print(f'[작업기] 남은 기록 정리는 다음 실행 때: {type(e).__name__}', flush=True)
         results = wp.run_all(client, youtube=runner, pause=lambda: rest(rz.DOWNLOAD_PAUSE, '쉬는 중'))
         full = len(results) >= wp.MAX_TASKS_PER_RUN
         if 'stop:bot' in results: cooldown.start(what=progress.load().get('stop_note'))
+        if 'stop:limit' in results and progress.load().get('stop_note') == rz.CHANNEL_LIMIT:
+            upload_rest.start(until=rz.upload_slot_at(reqlog.rows()), what=rz.CHANNEL_LIMIT)
         if runner is not None and 'stop:bot' not in results:
             changed = any(r.startswith(('upload:', 'takedown:')) for r in results)
             try: results.append(runner.sync(force=changed))
@@ -230,11 +242,13 @@ def main():
         progress.finish('error', type(e).__name__); raise
     stop = progress.stop_from_results(results, note=progress.load().get('stop_note'), full=full)
     if stop['code'] == 'bot' and cooldown.active(): stop['detail'] = blocked_detail(cooldown)   # 언제까지 쉬는지도
+    if stop['code'] == 'limit' and upload_rest.active(): stop['until'] = local_time(upload_rest.until())
     progress.finish(**stop)
     freed = wp.sweep_media()
     if freed: results.append(f'clean:{freed / 1e9:.1f}GB')
     shown = [r for r in results if r != 'sync:skip']
-    if a.watch and watch_summary(results): notify(watch_summary(results))
+    summary = watch_summary(results, rest_until=stop.get('until'))
+    if a.watch and summary: notify(summary)
     if not shown: print('[작업기] 할 일이 없어요', flush=True)
     for r in shown: print(f'[작업기] {r}', flush=True)
 
