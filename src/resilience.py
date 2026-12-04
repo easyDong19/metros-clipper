@@ -14,8 +14,13 @@ CHECK_EVERY = 30
 WAIT_LIMIT = 600
 RETRIES = 3
 COOLDOWN_HOURS = 24
-DOWNLOAD_PAUSE = (60, 180)   # 영상 하나 받은 뒤 쉬는 시간(초)
-UPLOAD_PAUSE = (15, 45)      # 클립 하나 올린 뒤 쉬는 시간(초)
+# 상대 서버에 몰아 보내지 않는다(초, 그 사이에서 무작위). 하루 90클립이 한도라 느려도 하루 안에 끝난다.
+# 한 경기가 사이트의 올리기 임대(180분) 안에 끝나야 한다(tests/test_pace.py).
+DOWNLOAD_PAUSE = (180, 420)  # 영상 하나 받아 분석한 뒤 쉬는 시간
+UPLOAD_PAUSE = (60, 90)      # 클립 하나 올린 뒤 쉬는 시간
+PLAYLIST_PAUSE = (30, 60)    # 재생목록 하나 만든 뒤 쉬는 시간(2026-12-03: 연달아 만들다 막힌 것으로 보인다)
+API_GAP = (5, 10)            # 유튜브 API 요청 사이(앞 요청이 끝난 뒤부터)
+YTDLP_GAP = (30, 60)         # yt-dlp 호출 사이(채널 확인 → 영상 받기)
 
 NETWORK_ERRORS = (urllib.error.URLError, ConnectionError, TimeoutError, socket.timeout, socket.gaierror, ssl.SSLError,
                   http.client.HTTPException)
@@ -150,6 +155,20 @@ def stop_reason(check=online):
 
 def pause(span, sleep=time.sleep, rand=random.uniform):
     sleep(rand(*span))
+
+
+class Spacer:
+    """같은 곳으로 나가는 요청 사이를 띄운다. 앞 요청이 끝난(done) 뒤 span초가 지나야 다음 요청이 나간다(wait)"""
+
+    def __init__(self, span, clock=time.monotonic, sleep=time.sleep, rand=random.uniform):
+        self.span, self.clock, self.sleep, self.rand, self.last = span, clock, sleep, rand, None
+
+    def wait(self):
+        if self.last is None: return
+        left = self.last + self.rand(*self.span) - self.clock()
+        if left > 0: self.sleep(left)
+
+    def done(self): self.last = self.clock()
 
 
 class Cooldown:

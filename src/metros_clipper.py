@@ -48,8 +48,8 @@ def sh(cmd):
     print('$', ' '.join(cmd)); subprocess.run(cmd, check=True)
 
 
-# 천천히 받기: 요청 사이 1초, 속도 8MB/s 상한 (협회 채널 영상만 받는다, 우회 옵션은 쓰지 않는다)
-YTDL_POLITE = ['--sleep-requests', '1', '--limit-rate', '8M']
+# 천천히 받기: 요청 사이 3초, 속도 4MB/s 상한 (협회 채널 영상만 받는다, 우회 옵션은 쓰지 않는다)
+YTDL_POLITE = ['--sleep-requests', '3', '--limit-rate', '4M']
 YTDL_STOP = ('not a bot', '429', 'too many requests', 'video unavailable', 'video is unavailable', 'private video', 'has been removed')
 
 
@@ -66,7 +66,7 @@ def ytdl(args, tries=3):
         if r.returncode == 0: return r
         if i == tries - 1 or any(s in (r.stderr or '').lower() for s in YTDL_STOP):
             raise subprocess.CalledProcessError(r.returncode, cmd, stderr=r.stderr)
-        print(f'yt-dlp 실패 -> {10 * (i + 1)}초 후 재시도'); time.sleep(10 * (i + 1))
+        print(f'yt-dlp 실패 -> {30 * (i + 1)}초 후 재시도'); time.sleep(30 * (i + 1))
 
 
 def ffmpeg_exe():
@@ -78,10 +78,11 @@ def ffmpeg_exe():
         return shutil.which('ffmpeg') or 'ffmpeg'
 
 
-def download(url, out, need_src=True):
+def download(url, out, need_src=True, need_ana=True):
+    """분석용 360p와 자르기용 720p 원본을 받는다. 쓰지 않을 쪽은 받지 않는다(need_ana·need_src)"""
     a = os.path.join(out, 'analysis_360p.mp4')
     v = os.path.join(out, 'source_720p.mp4')
-    if not os.path.exists(a):
+    if need_ana and not os.path.exists(a):
         ytdl(['--no-progress', '-f', '134/18', '-o', a, url])
     if need_src and not os.path.exists(v):
         ytdl(['--no-progress', '--ffmpeg-location', ffmpeg_exe(),

@@ -46,10 +46,11 @@ class UploadState:
 
 
 class UploadRunner:
-    def __init__(self, client, yt, cut_clip, state, sync_state_path, clock=time.time, pause=None):
+    def __init__(self, client, yt, cut_clip, state, sync_state_path, clock=time.time, pause=None, playlist_pause=None):
         self.client, self.yt, self.cut_clip, self.state = client, yt, cut_clip, state
         self.sync_state_path, self.clock = sync_state_path, clock
         self.pause = pause  # 클립 하나 올린 뒤 쉬기(한꺼번에 몰아 올리지 않는다)
+        self.playlist_pause = playlist_pause  # 재생목록 하나 만든 뒤 쉬기(연달아 만들지 않는다)
 
     # upload ------------------------------------------------------------------------------------
     def _ensure_playlists(self, task):
@@ -59,11 +60,13 @@ class UploadRunner:
             season['playlist_id'] = self.yt.create_playlist(season['title'])
             self.client.playlist(kind='season', season_year=season['season_year'], squad_code=season['squad_code'],
                                  playlist_id=season['playlist_id'])
+            if self.playlist_pause: self.playlist_pause()
         players = {}
         for p in pls['players']:
             if not p['playlist_id']:
                 p['playlist_id'] = self.yt.create_playlist(p['title'])
                 self.client.playlist(kind='player', player_id=p['player_id'], playlist_id=p['playlist_id'])
+                if self.playlist_pause: self.playlist_pause()
             players[p['player_id']] = p['playlist_id']
         return season['playlist_id'], players
 

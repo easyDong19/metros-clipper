@@ -200,7 +200,7 @@ class Pacing(unittest.TestCase):
     def test_pause_span(self):
         got = []
         rz.pause(rz.DOWNLOAD_PAUSE, sleep=got.append, rand=lambda a, b: (a, b))
-        self.assertEqual(got, [(60, 180)])
+        self.assertEqual(got, [rz.DOWNLOAD_PAUSE])
 
 
 class CooldownState(unittest.TestCase):

@@ -125,7 +125,7 @@ class Writes(unittest.TestCase):
         import metros_clipper as m
         from unittest import mock
         seen = []
-        def fake_download(url, out, need_src=True):
+        def fake_download(url, out, need_src=True, need_ana=True):
             seen.append(progress.load(self.path).get('step')); return os.path.join(out, 'a.mp4'), os.path.join(out, 's.mp4')
         item = {'source_video_id': 'VidNew00001', 'source_channel': 'association', 'pa_no': 1, 'start_s': 1, 'end_s': 9}
         with mock.patch.object(wp, 'ROOT', self.dir.name), mock.patch.object(m, 'download', fake_download), \
