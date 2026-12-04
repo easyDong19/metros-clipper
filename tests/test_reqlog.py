@@ -110,6 +110,23 @@ class ReqLog(unittest.TestCase):
         self.assertNotIn('message', net)                                     # 다른 오류 문구에는 경로가 들어갈 수 있다
         self.assertEqual(slow['why'], 'timeout')
 
+    def test_cutting_from_a_source_already_here_is_not_a_request(self):
+        """원본을 이미 받았으면 유튜브로 나가는 게 없다. 클립마다 '영상 받기'가 한 줄씩 찍히면 요청 수가 부푼다"""
+        from unittest import mock
+        import metros_clipper as m
+        calls = []
+        def fake_download(url, out, need_src=True, need_ana=True):
+            calls.append(url); src = os.path.join(out, 'source_720p.mp4'); open(src, 'w').close()
+            return os.path.join(out, 'analysis_360p.mp4'), src
+        item = dict(source_video_id='AssocVid001', source_channel='association', start_s=1.0, end_s=62.0)
+        with mock.patch.object(wp, 'ROOT', self.tmp.name), mock.patch.object(m, 'download', fake_download), \
+                mock.patch.object(wp.subprocess, 'run', lambda *a, **k: None):
+            for pa in (1, 2, 3):
+                path, _ = wp.cut_clip({'job_id': 'job-12345678'}, dict(item, pa_no=pa), channel_of=lambda v: wp.ASSOCIATION_CHANNEL_ID)
+        self.assertEqual(len(calls), 1)                                       # 첫 타석에서만 받는다
+        self.assertEqual([r['what'] for r in reqlog.rows()], ['영상 받기'])
+        self.assertTrue(path.endswith('pa003.mp4'))
+
     def test_counts_only_the_window_before_now(self):
         reqlog.note('api', 'playlists.insert', True)                          # 2시간 전
         self.clock.t += 7200 - 600

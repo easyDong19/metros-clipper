@@ -135,7 +135,8 @@ class Writes(unittest.TestCase):
             self.assertNotIn('step', progress.load(self.path))       # 받고 나면 올린 클립 수로 돌아간다
             open(os.path.join(self.dir.name, 'out_VidNew00001', 'source_720p.mp4'), 'w').close()
             wp.cut_clip({'job_id': 'job12345'}, item, channel_of=lambda v: wp.ASSOCIATION_CHANNEL_ID)
-            self.assertEqual(seen[1], None)                           # 이미 받은 원본이면 받는 중으로 바꾸지 않는다
+            self.assertEqual(len(seen), 1)                            # 이미 받은 원본이면 받지도, 받는 중으로 바꾸지도 않는다
+            self.assertNotIn('step', progress.load(self.path))
 
     def test_block_notes_which_request(self):
         import resilience as rz

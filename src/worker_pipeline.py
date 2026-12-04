@@ -202,11 +202,11 @@ def cut_clip(task, item, channel_of=channel_of):
     vid = item['source_video_id']
     if item['source_channel'] != 'association' or channel_of(vid) != ASSOCIATION_CHANNEL_ID: raise ChannelNotAllowed(vid)
     out = video_dir(vid); os.makedirs(os.path.join(out, 'clips'), exist_ok=True)
-    receiving = not os.path.exists(os.path.join(out, MEDIA[1]))
-    if receiving: progress.step(GETTING, folder=os.path.basename(out))
-    try: _, src = _yt(lambda: m.download(f'https://www.youtube.com/watch?v={vid}', out, need_src=True, need_ana=False), what=RECEIVING)
-    finally:
-        if receiving: progress.step(None)   # 받고 나면 막대는 올린 클립 수로 돌아간다
+    src = os.path.join(out, MEDIA[1])
+    if not os.path.exists(src):   # 원본이 있으면 유튜브로 나가는 게 없다(요청으로 세지도, 간격을 기다리지도 않는다)
+        progress.step(GETTING, folder=os.path.basename(out))
+        try: _, src = _yt(lambda: m.download(f'https://www.youtube.com/watch?v={vid}', out, need_src=True, need_ana=False), what=RECEIVING)
+        finally: progress.step(None)   # 받고 나면 막대는 올린 클립 수로 돌아간다
     path = os.path.join(out, 'clips', f"{task['job_id'][:8]}_pa{item['pa_no']:03d}.mp4")
     if not os.path.exists(path):
         subprocess.run([m.ffmpeg_exe(), '-y', '-loglevel', 'error', '-ss', str(item['start_s']), '-to', str(item['end_s']),
