@@ -90,7 +90,7 @@ class UploadRunner:
                 entry = {'vid': self.yt.upload_clip(path, it['title'], it['description']), 'duration': duration,
                          'player': False, 'season': False}
                 self.state.put(job, pa, entry)
-                progress.bump('uploads_today')
+                progress.count_upload()
                 if self.pause: self.pause()
             if not entry['player']:
                 self.yt.insert_item(player_pids[it['player_id']], entry['vid'], it['player_position'])
