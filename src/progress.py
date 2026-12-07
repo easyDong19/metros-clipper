@@ -106,6 +106,7 @@ STOPS = {
     'lease': ('오래 끊겨 분석을 놓침', False),
     'battery': ('배터리 20% 미만', False),
     'lid': ('덮개가 닫힘', False),
+    'power': ('전원을 연결하면 분석해요', False),
     'interrupted': ('직접 멈춤', False),
     'download': ('영상 받기 실패', True),
     'login': ('유튜브 로그인 필요', True),

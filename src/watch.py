@@ -2,6 +2,7 @@
 
 launchd가 로그인 때와 하루 네 번(0·6·12·18시) `python tools/worker.py --watch`를 실행한다. 그 시각에 맥이 잠들어 있었으면 깨어날 때 한 번 한다.
 덮개가 닫혀 있으면 확인하지 않고 끝난다(덮개가 닫힌 맥은 잠깐씩만 깨어나 요청이 끊긴다). 도는 중에 닫혀도 그 실행을 끝낸다.
+배터리로 돌 때는 분석을 받지 않고 올리기·내리기만 한다(사이트 ADR-0061). 전원을 연결한 뒤 첫 확인 때 분석한다.
 1. clip-worker에 `pending`을 묻는다: 올해 1월 1일(KST) 이후 끝났는데 클립도 작업도 없는 우리 조 리그 경기.
 2. 협회 영상이 붙은 경기가 있으면 맥 확인 창으로 묻는다. `올리기`를 누른 경우에만 `request`를 보낸다.
    `나중에`를 누르거나 1시간 동안 답이 없으면 다음 확인 때 다시 묻는다.
@@ -129,6 +130,17 @@ def parse_battery_low(out):
     if "'Battery Power'" not in out: return False
     m = re.search(r'(\d+)%', out)
     return bool(m) and int(m.group(1)) < LOW_BATTERY
+
+
+def on_battery():
+    """배터리로 돌고 있으면 True. 확인할 수 없으면 False"""
+    try: out = subprocess.run(['pmset', '-g', 'batt'], capture_output=True, text=True, check=False, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError): return False
+    return parse_on_battery(out)
+
+
+def parse_on_battery(out):
+    return "'Battery Power'" in out
 
 
 def lid_closed():

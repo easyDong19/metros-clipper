@@ -47,6 +47,7 @@ class VideoGone(WorkerStop):
 
 
 ytdlp_gap = None   # yt-dlp 호출 사이 간격(rz.Spacer). 작업기가 켠다(tools/worker.py), 없으면 바로 부른다
+can_analyze = lambda: True   # 분석을 받아도 되나. 확인 모드는 배터리면 False(tools/worker.py, 사이트 ADR-0061). 물어볼 때마다 본다
 
 
 def _yt(fn, what=''):
@@ -233,7 +234,7 @@ def tick(client, analyze=analyze_task, youtube=None, check=rz.online, sleep=time
     """한 번 묻고 처리한다. 돌려주는 값: idle · report:<상태> · rejected · fail · upload:<n/m> · takedown:<n>
     · stop:<이유>(이번 실행을 멈춤: offline·download·bot·lease·limit·quota·lid 등) · skip:<종류>
     끊김은 실패로 치지 않는다. 연결을 기다렸다 잇고, 안 되면 stop으로 멈춰 다음 실행에서 잇는다"""
-    task = client.claim(youtube_ready=youtube is not None)['task']
+    task = client.claim(youtube_ready=youtube is not None, analyze=can_analyze())['task']
     if task is None: return 'idle'
     progress.claimed(task)
     if task['kind'] in ('upload', 'takedown'):

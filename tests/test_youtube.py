@@ -352,7 +352,7 @@ class Tick(unittest.TestCase):
         seen = []
 
         class FakeSite:
-            def claim(self, youtube_ready):
+            def claim(self, youtube_ready, analyze=True):
                 seen.append(youtube_ready); return {'task': {'kind': 'takedown', 'clips': []}}
 
         class FakeRunner:
@@ -362,7 +362,7 @@ class Tick(unittest.TestCase):
 
     def test_upload_error_stops_run_without_failing_job(self):
         class FakeSite:
-            def claim(self, youtube_ready): return {'task': {'kind': 'upload', 'job_id': 'j'}}
+            def claim(self, youtube_ready, analyze=True): return {'task': {'kind': 'upload', 'job_id': 'j'}}
             def fail(self, *a): raise AssertionError('업로드 중 오류로 작업을 실패로 바꾸지 않는다')
 
         class FakeRunner:

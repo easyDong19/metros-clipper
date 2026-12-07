@@ -99,6 +99,11 @@ def blocked_detail(cooldown):
     return ' · '.join(x for x in (cooldown.what(), f'{until}까지') if x)
 
 
+def waiting_analysis():
+    """분석을 기다리는 경기가 있나(상태 창의 경기 목록 기준)"""
+    return any(g.get('job_status') == 'queued' for g in progress.load()['games'].values())
+
+
 def local_time(when):
     return when.astimezone().strftime('%m-%d %H:%M')
 
@@ -178,6 +183,7 @@ def main():
     started = time.time()
     progress.update(pid=os.getpid(), started_at=started, finished_at=None, stop=None, stop_note=None, step=None, stage='시작',
                     detail=None, resume_at=None, current_game=None, next_check=watch.next_check(started) if a.watch else None)
+    wp.can_analyze = (lambda: not watch.on_battery()) if a.watch else (lambda: True)   # 확인 모드는 전원이 연결됐을 때만 분석한다
     if a.watch:   # 건너뛴 까닭도 상태 창에 남긴다
         if watch.lid_closed():   # 덮개가 닫힌 맥은 예약 시각에 잠깐만 깨어난다. 그 틈에는 아무것도 묻지 않는다
             progress.finish('lid'); return print('[작업기] 덮개가 닫혀 있어 다음 확인 때 해요', flush=True)
@@ -245,6 +251,7 @@ def main():
     except Exception as e:  # 예상 못 한 오류도 상태 창에 남긴다(메시지에는 경로가 들어갈 수 있어 종류만)
         progress.finish('error', type(e).__name__); raise
     stop = progress.stop_from_results(results, note=progress.load().get('stop_note'), full=full)
+    if stop['code'] == 'done' and not wp.can_analyze() and waiting_analysis(): stop = {'code': 'power'}   # 할 일이 남았는데 배터리라 쉰다
     if stop['code'] == 'bot' and cooldown.active(): stop['detail'] = blocked_detail(cooldown)   # 언제까지 쉬는지도
     if stop['code'] == 'limit' and upload_rest.active(): stop['until'] = local_time(upload_rest.until())
     progress.finish(**stop)

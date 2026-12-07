@@ -104,7 +104,7 @@ class FakeSite:
     def __init__(self, task=TASK, report=None):
         self.task, self.sent, self._report = task, [], report
 
-    def claim(self, youtube_ready): return {'task': self.task}
+    def claim(self, youtube_ready, analyze=True): return {'task': self.task}
     def fail(self, *a): self.sent.append(('fail',) + a); return {}
 
     def report(self, body):
@@ -251,7 +251,7 @@ class Pacing(unittest.TestCase):
     def test_pause_after_analysis_not_after_stop(self):
         queue, paused = [TASK, TASK, None], []
         class Site(FakeSite):
-            def claim(self, youtube_ready): return {'task': queue.pop(0)}
+            def claim(self, youtube_ready, analyze=True): return {'task': queue.pop(0)}
         out = wp.run_all(Site(), analyze=lambda t: {'op': 'report'}, pause=lambda: paused.append(1))
         self.assertEqual((out, len(paused)), (['report:uploading', 'report:uploading'], 2))
         paused.clear()

@@ -69,8 +69,9 @@ class WorkerClient:
     def hello(self, worker_version, youtube_ready):
         return self._call('hello', worker_version=worker_version, youtube_ready=youtube_ready)
 
-    def claim(self, youtube_ready):
-        return self._call('claim', youtube_ready=youtube_ready)
+    def claim(self, youtube_ready, analyze=True):
+        """analyze=False면 사이트가 분석 작업을 주지 않는다(배터리로 돌 때, 사이트 ADR-0061). 옛 사이트는 이 항목을 버린다"""
+        return self._call('claim', youtube_ready=youtube_ready, analyze=analyze)
 
     def report(self, body):
         fields = {k: v for k, v in body.items() if k not in ('op', 'contract')}

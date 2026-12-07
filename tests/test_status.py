@@ -60,7 +60,7 @@ class Writes(unittest.TestCase):
 
     def test_tick_records_report_status_and_planned(self):
         class Site:
-            def claim(self, youtube_ready): return {'task': TASK}
+            def claim(self, youtube_ready, analyze=True): return {'task': TASK}
             def report(self, body): return {'status': 'review'}
         rep = {'op': 'report', 'clips': [{'start_s': 1.0}, {'start_s': None}, {'start_s': 5.0}]}
         self.assertEqual(wp.tick(Site(), analyze=lambda t: rep), 'report:review')
@@ -111,7 +111,7 @@ class Writes(unittest.TestCase):
 
     def test_tick_clears_step_after_analysis(self):
         class Site:
-            def claim(self, youtube_ready): return {'task': TASK}
+            def claim(self, youtube_ready, analyze=True): return {'task': TASK}
             def report(self, body): return {'status': 'uploading'}
             def fail(self, *a): pass
         def analyze(task):
@@ -145,7 +145,7 @@ class Writes(unittest.TestCase):
         from test_resilience import HttpErr
         from unittest import mock
         class Site:
-            def claim(self, youtube_ready): return {'task': TASK}
+            def claim(self, youtube_ready, analyze=True): return {'task': TASK}
         def blocked(task): raise rz.BotBlocked('영상 받기')
         with mock.patch('builtins.print', lambda *a, **k: None):
             self.assertEqual(wp.tick(Site(), analyze=blocked), 'stop:bot')
@@ -187,7 +187,7 @@ class WorkerEnds(unittest.TestCase):
         progress.configure(None); progress._listeners.clear(); self.dir.cleanup()
 
     def run_main(self, hello=None, battery_low=False, online=True, on_start=None, run_all=None, cuts=0, runner_cuts=0, argv=None,
-                 lid_closed=False, runner=None):
+                 lid_closed=False, runner=None, on_battery=False):
         """cuts·runner_cuts: 사이트 인사·유튜브 로그인 확인이 처음 몇 번 끊기는지. online은 값 하나나 차례로 돌려줄 목록"""
         from unittest import mock
         from clip_worker_client import ServerError
@@ -205,6 +205,7 @@ class WorkerEnds(unittest.TestCase):
                 if isinstance(hello, BaseException): raise hello
                 return {'uploads_today': 0, 'daily_upload_limit': 90}
             def pending(self, since): return {'games': []}
+            def games(self, date): return {'games': []}                 # 상태 창 경기 목록 맞추기(바뀐 것 없음)
         def fake_runner(*a):
             seen['runner'] += 1
             if seen['runner'] <= runner_cuts: raise TransportError('cut')
@@ -213,6 +214,7 @@ class WorkerEnds(unittest.TestCase):
         with mock.patch.object(w, 'ROOT', self.dir.name), mock.patch.object(sys, 'argv', argv or self.argv), \
              mock.patch.object(w.watch, 'battery_low', lambda: battery_low), mock.patch.object(w.rz, 'online', is_online), \
              mock.patch.object(w.watch, 'lid_closed', lambda: lid_closed, create=True), \
+             mock.patch.object(w.watch, 'on_battery', lambda: on_battery, create=True), \
              mock.patch.object(w, 'nap', seen['naps'].append, create=True), \
              mock.patch.object(w.watch, 'keep_awake', lambda: None), mock.patch.object(w, 'notify', lambda *a: None), \
              mock.patch.object(w, 'WorkerClient', Client), mock.patch.object(w, 'youtube_runner', fake_runner), \
@@ -234,6 +236,21 @@ class WorkerEnds(unittest.TestCase):
         self.assertEqual(s['stop'], {'code': 'battery'}); self.assertTrue(s['finished_at'])
         self.assertEqual(s['next_check'], self.w.watch.next_check(s['started_at']))   # 정해진 시각(잠들어도 밀리지 않는다)
         self.assertEqual(self.run_main(online=False)['stop'], {'code': 'offline'})
+
+    def test_watch_analyzes_only_on_power(self):
+        """확인 모드는 배터리면 분석을 받지 않는다(사이트 ADR-0061). 손으로 돌릴 때는 전원과 상관없이 받는다"""
+        seen = []
+        def run_all(*a, **k): seen.append(self.w.wp.can_analyze()); return []
+        self.run_main(on_battery=True, run_all=run_all)
+        self.run_main(on_battery=False, run_all=run_all)
+        self.run_main(on_battery=True, run_all=run_all, argv=[x for x in self.argv if x != '--watch'])
+        self.assertEqual(seen, [False, True, True])
+
+    def test_waiting_for_power_leaves_a_reason(self):
+        def run_all(*a, **k):
+            progress.game('g1', date='2026-08-29', squad='B', opponent='x', job_status='queued'); return []
+        self.assertEqual(self.run_main(on_battery=True, run_all=run_all)['stop'], {'code': 'power'})
+        self.assertEqual(self.run_main(on_battery=False, run_all=run_all)['stop'], {'code': 'done'})
 
     def test_closed_lid_skips_the_check(self):
         """덮개가 닫힌 맥은 예약 시각에 잠깐만 깨어난다. 그때 뜬 작업기는 사이트에도 유튜브에도 묻지 않고 끝난다"""
@@ -417,12 +434,13 @@ class Stops(unittest.TestCase):
         self.assertEqual(L({'code': 'error', 'detail': 'KeyError'}), '오류 · KeyError')
         self.assertEqual(L({'code': 'done'}), '남은 작업 없음')
         self.assertEqual(L({'code': 'lid'}), '덮개가 닫힘')
+        self.assertEqual(L({'code': 'power'}), '전원을 연결하면 분석해요')
         self.assertEqual(L({'code': '처음 보는 값'}), '처음 보는 값')
         self.assertIsNone(L(None))
 
     def test_only_problems_need_a_look(self):
         look = progress.needs_look
-        for code in ('done', 'more', 'limit', 'quota', 'bot', 'offline', 'lease', 'battery', 'lid', 'interrupted'):
+        for code in ('done', 'more', 'limit', 'quota', 'bot', 'offline', 'lease', 'battery', 'lid', 'power', 'interrupted'):
             self.assertFalse(look({'code': code}), code)
         for code in ('download', 'login', 'gone', 'auth', 'site', 'sync', 'error', '처음 보는 값'):
             self.assertTrue(look({'code': code}), code)

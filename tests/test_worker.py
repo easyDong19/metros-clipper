@@ -145,7 +145,9 @@ class Client(unittest.TestCase):
         self.assertIsNone(self.client.claim(youtube_ready=False)['task'])
         headers, body = FakeServer.seen[0]
         self.assertEqual(headers.get('x-clip-token'), 'secret-token')
-        self.assertEqual(body, {'contract': 1, 'op': 'claim', 'youtube_ready': False})
+        self.assertEqual(body, {'contract': 1, 'op': 'claim', 'youtube_ready': False, 'analyze': True})
+        self.client.claim(youtube_ready=True, analyze=False)              # 배터리로 돌 때(사이트 ADR-0061)
+        self.assertEqual(FakeServer.seen[1][1], {'contract': 1, 'op': 'claim', 'youtube_ready': True, 'analyze': False})
 
     def test_errors(self):
         for status, body, exc in [(401, {'error': 'unauthorized'}, AuthError), (426, {'error': 'contract', 'expected': 2}, ContractError),
@@ -171,7 +173,7 @@ class Worker(unittest.TestCase):
         sent = []
 
         class Fake:
-            def claim(self, youtube_ready): return {'task': TASK}
+            def claim(self, youtube_ready, analyze=True): return {'task': TASK}
             def report(self, body): sent.append(('report', body)); return {'status': 'uploading'}
             def fail(self, job_id, stage, message): sent.append(('fail', job_id, stage, message)); return {}
 
@@ -184,7 +186,7 @@ class Worker(unittest.TestCase):
         sent = []
 
         class Fake:
-            def claim(self, youtube_ready): return {'task': TASK}
+            def claim(self, youtube_ready, analyze=True): return {'task': TASK}
             def fail(self, job_id, stage, message): sent.append((job_id, stage, message)); return {}
 
         def boom(task): raise wp.ChannelNotAllowed('UCx')
@@ -196,7 +198,7 @@ class Worker(unittest.TestCase):
         queue = [TASK, TASK, None]
 
         class Fake:
-            def claim(self, youtube_ready): return {'task': queue.pop(0)}
+            def claim(self, youtube_ready, analyze=True): return {'task': queue.pop(0)}
             def report(self, body): return {'status': 'uploading'}
 
         out = wp.run_all(Fake(), analyze=lambda t: {'op': 'report'})
@@ -205,7 +207,7 @@ class Worker(unittest.TestCase):
 
     def test_run_all_stops_at_limit(self):
         class Fake:
-            def claim(self, youtube_ready): return {'task': TASK}
+            def claim(self, youtube_ready, analyze=True): return {'task': TASK}
             def report(self, body): return {'status': 'review'}
 
         self.assertEqual(len(wp.run_all(Fake(), analyze=lambda t: {}, max_tasks=3)), 3)
@@ -213,13 +215,13 @@ class Worker(unittest.TestCase):
     def test_run_all_stops_on_skip(self):
         """C1에서는 analyze 말고 다른 작업이 오면(그럴 일은 없지만) 같은 작업을 계속 받지 않게 멈춘다"""
         class Fake:
-            def claim(self, youtube_ready): return {'task': {'kind': 'upload', 'job_id': 'j'}}
+            def claim(self, youtube_ready, analyze=True): return {'task': {'kind': 'upload', 'job_id': 'j'}}
 
         self.assertEqual(wp.run_all(Fake(), analyze=lambda t: {}), ['skip:upload'])
 
     def test_upload_and_takedown_wait_for_c2(self):
         class Fake:
-            def claim(self, youtube_ready):
+            def claim(self, youtube_ready, analyze=True):
                 assert youtube_ready is False          # C1에는 업로드가 없어 analyze만 받는다
                 return {'task': None}
         self.assertEqual(wp.tick(Fake(), analyze=lambda t: None), 'idle')
@@ -376,12 +378,37 @@ class Watch(unittest.TestCase):
         self.assertFalse(watch.parse_battery_low("Now drawing from 'AC Power'\n -InternalBattery-0\t5%; charging"))
         self.assertFalse(watch.parse_battery_low(''))
 
+    def test_on_battery(self):
+        self.assertTrue(watch.parse_on_battery("Now drawing from 'Battery Power'\n -InternalBattery-0\t85%; discharging"))
+        self.assertFalse(watch.parse_on_battery("Now drawing from 'AC Power'\n -InternalBattery-0\t85%; charged"))
+        self.assertFalse(watch.parse_on_battery(''))                       # 배터리가 없는 맥·읽기 실패
+
     def test_lid(self):
         closed = '      "AppleClamshellCausesSleep" = Yes\n      "AppleClamshellState" = Yes\n'
         self.assertTrue(watch.parse_lid_closed(closed))
         self.assertFalse(watch.parse_lid_closed(closed.replace('State" = Yes', 'State" = No')))
         self.assertFalse(watch.parse_lid_closed(closed.replace('Sleep" = Yes', 'Sleep" = No')))   # 바깥 화면을 물려 덮개를 닫아도 안 자는 맥
         self.assertFalse(watch.parse_lid_closed(''))                                              # 덮개가 없는 맥·읽기 실패
+
+
+class AnalyzeOnPower(unittest.TestCase):
+    """배터리로 돌 때는 분석을 받지 않는다(사이트 ADR-0061). 물어볼 때마다 전원을 본다"""
+
+    def asked(self, can):
+        seen = []
+        class Site:
+            def claim(self, youtube_ready, analyze=True): seen.append(analyze); return {'task': None}
+        from unittest import mock
+        with mock.patch.object(wp, 'can_analyze', can):
+            self.assertEqual(wp.tick(Site()), 'idle')
+        return seen
+
+    def test_claim_asks_with_power(self):
+        self.assertEqual(self.asked(lambda: False), [False])
+        self.assertEqual(self.asked(lambda: True), [True])
+
+    def test_default_analyzes(self):                                     # 손으로 돌릴 때·테스트
+        self.assertTrue(wp.can_analyze())
 
 
 class MediaCleanup(unittest.TestCase):
