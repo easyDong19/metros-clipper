@@ -186,7 +186,8 @@ class WorkerEnds(unittest.TestCase):
     def tearDown(self):
         progress.configure(None); progress._listeners.clear(); self.dir.cleanup()
 
-    def run_main(self, hello=None, battery_low=False, online=True, on_start=None, run_all=None, cuts=0, runner_cuts=0, argv=None):
+    def run_main(self, hello=None, battery_low=False, online=True, on_start=None, run_all=None, cuts=0, runner_cuts=0, argv=None,
+                 lid_closed=False, runner=None):
         """cuts·runner_cuts: 사이트 인사·유튜브 로그인 확인이 처음 몇 번 끊기는지. online은 값 하나나 차례로 돌려줄 목록"""
         from unittest import mock
         from clip_worker_client import ServerError
@@ -207,9 +208,11 @@ class WorkerEnds(unittest.TestCase):
         def fake_runner(*a):
             seen['runner'] += 1
             if seen['runner'] <= runner_cuts: raise TransportError('cut')
+            return runner
         def is_online(): return (answers.pop(0) if len(answers) > 1 else answers[0]) if answers else online
         with mock.patch.object(w, 'ROOT', self.dir.name), mock.patch.object(sys, 'argv', argv or self.argv), \
              mock.patch.object(w.watch, 'battery_low', lambda: battery_low), mock.patch.object(w.rz, 'online', is_online), \
+             mock.patch.object(w.watch, 'lid_closed', lambda: lid_closed, create=True), \
              mock.patch.object(w, 'nap', seen['naps'].append, create=True), \
              mock.patch.object(w.watch, 'keep_awake', lambda: None), mock.patch.object(w, 'notify', lambda *a: None), \
              mock.patch.object(w, 'WorkerClient', Client), mock.patch.object(w, 'youtube_runner', fake_runner), \
@@ -232,9 +235,29 @@ class WorkerEnds(unittest.TestCase):
         self.assertEqual(s['next_check'], self.w.watch.next_check(s['started_at']))   # 정해진 시각(잠들어도 밀리지 않는다)
         self.assertEqual(self.run_main(online=False)['stop'], {'code': 'offline'})
 
+    def test_closed_lid_skips_the_check(self):
+        """덮개가 닫힌 맥은 예약 시각에 잠깐만 깨어난다. 그때 뜬 작업기는 사이트에도 유튜브에도 묻지 않고 끝난다"""
+        s = self.run_main(lid_closed=True)
+        self.assertEqual(s['stop'], {'code': 'lid'}); self.assertTrue(s['finished_at'])
+        self.assertEqual((self.seen['hello'], self.seen['runner']), (0, 0))
+
+    def test_lid_closing_at_the_start_ends_the_run(self):
+        from unittest import mock
+        with mock.patch.object(self.w.rz, 'lid_closed', lambda: True, create=True):
+            s = self.run_main(cuts=1)                                      # 인사 도중 덮개가 닫혀 끊겼다
+        self.assertEqual(s['stop'], {'code': 'lid'})
+        self.assertEqual((self.seen['hello'], self.seen['naps']), (1, []))
+
+    def test_lid_closing_mid_run_skips_the_playlist_sync(self):
+        class Runner:
+            def settle_all(self): pass
+            def sync(runner, force=False): self.fail('덮개가 닫힌 뒤에는 유튜브에 묻지 않는다')
+        s = self.run_main(run_all=lambda *a, **k: ['upload:5/38', 'stop:lid'], runner=Runner())
+        self.assertEqual(s['stop'], {'code': 'lid'})
+
     def test_start_survives_a_cut_connection(self):
-        """덮개가 닫힌 맥이 2초만 깨어난 사이에 떠서 인사 도중 다시 잠들면 연결이 끊긴다(12/3 18:09 · 12/4 0:14).
-        그 확인을 버리지 않고 연결을 기다렸다 다시 인사한다"""
+        """맥이 막 깨어났을 때는 인사 도중 연결이 끊기기도 한다(12/3 18:09 · 12/4 0:14).
+        덮개가 열려 있으면 그 확인을 버리지 않고 연결을 기다렸다 다시 인사한다"""
         s = self.run_main(cuts=2)
         self.assertEqual(s['stop']['code'], 'done')
         self.assertEqual(self.seen['hello'], 3)
@@ -365,7 +388,7 @@ class Stops(unittest.TestCase):
         self.assertEqual(f(['upload:28/28', 'stop:limit', 'sync:gone 0, rename 0'], note='uploadLimitExceeded'),
                          {'code': 'limit', 'detail': 'uploadLimitExceeded'})
         self.assertEqual(f(['stop:limit']), {'code': 'limit'})
-        for code in ('quota', 'bot', 'download', 'offline', 'lease'):
+        for code in ('quota', 'bot', 'download', 'offline', 'lease', 'lid'):
             self.assertEqual(f(['report:done', f'stop:{code}']), {'code': code})
         self.assertEqual(f(['stop:upload VideoGone']), {'code': 'gone'})
         self.assertEqual(f(['stop:upload HttpError']), {'code': 'error', 'detail': 'HttpError'})
@@ -393,12 +416,13 @@ class Stops(unittest.TestCase):
         self.assertEqual(L({'code': 'bot', 'detail': '12-03 21:47까지'}), '유튜브가 요청을 막음 · 12-03 21:47까지')
         self.assertEqual(L({'code': 'error', 'detail': 'KeyError'}), '오류 · KeyError')
         self.assertEqual(L({'code': 'done'}), '남은 작업 없음')
+        self.assertEqual(L({'code': 'lid'}), '덮개가 닫힘')
         self.assertEqual(L({'code': '처음 보는 값'}), '처음 보는 값')
         self.assertIsNone(L(None))
 
     def test_only_problems_need_a_look(self):
         look = progress.needs_look
-        for code in ('done', 'more', 'limit', 'quota', 'bot', 'offline', 'lease', 'battery', 'interrupted'):
+        for code in ('done', 'more', 'limit', 'quota', 'bot', 'offline', 'lease', 'battery', 'lid', 'interrupted'):
             self.assertFalse(look({'code': code}), code)
         for code in ('download', 'login', 'gone', 'auth', 'site', 'sync', 'error', '처음 보는 값'):
             self.assertTrue(look({'code': code}), code)

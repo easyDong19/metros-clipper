@@ -69,8 +69,8 @@ def nap(secs): time.sleep(secs)
 
 def patiently(fn):
     """확인을 시작할 때의 연결: 끊기면 연결을 기다렸다 다시 한다. 계속 끊기면 rz.Transient.
-    덮개가 닫힌 맥은 예약 시각에 2초쯤만 깨어났다 다시 잠든다. 그 사이에 뜬 작업기는 요청 도중 끊기는데(2026-12-03 18:09),
-    여기서 포기하면 그 확인이 통째로 사라진다. 기다리면 맥이 제대로 깨어났을 때 이어서 한다"""
+    맥이 막 깨어났을 때는 요청이 도중에 끊기기도 한다(2026-12-03 18:09). 여기서 포기하면 그 확인이 통째로 사라진다.
+    덮개가 닫혀서 끊긴 것이면 기다리지 않고 끝낸다(rz.LidClosed)"""
     return rz.retrying(fn, check=lambda: rz.online(), sleep=nap, retries=START_RETRIES, say=lambda s: print(s, flush=True))
 
 
@@ -179,6 +179,8 @@ def main():
     progress.update(pid=os.getpid(), started_at=started, finished_at=None, stop=None, stop_note=None, step=None, stage='시작',
                     detail=None, resume_at=None, current_game=None, next_check=watch.next_check(started) if a.watch else None)
     if a.watch:   # 건너뛴 까닭도 상태 창에 남긴다
+        if watch.lid_closed():   # 덮개가 닫힌 맥은 예약 시각에 잠깐만 깨어난다. 그 틈에는 아무것도 묻지 않는다
+            progress.finish('lid'); return print('[작업기] 덮개가 닫혀 있어 다음 확인 때 해요', flush=True)
         if watch.battery_low():
             progress.finish('battery'); return print('[작업기] 배터리가 20% 미만이라 다음 확인 때 해요', flush=True)
         watch.keep_awake()
@@ -223,7 +225,7 @@ def main():
         if 'stop:bot' in results: cooldown.start(what=progress.load().get('stop_note'))
         if 'stop:limit' in results and progress.load().get('stop_note') == rz.CHANNEL_LIMIT:
             upload_rest.start(until=rz.upload_slot_at(reqlog.rows()), what=rz.CHANNEL_LIMIT)
-        if runner is not None and 'stop:bot' not in results:
+        if runner is not None and 'stop:bot' not in results and 'stop:lid' not in results:
             changed = any(r.startswith(('upload:', 'takedown:')) for r in results)
             try: results.append(runner.sync(force=changed))
             except Exception as e: results.append(f'stop:sync {type(e).__name__}')  # 맞추기는 다음 실행 때 다시 한다
@@ -231,6 +233,8 @@ def main():
         progress.finish('auth')
         if a.watch: notify('작업기를 확인해 주세요: 토큰이나 버전이 맞지 않아요')
         sys.exit(f'[작업기] {e}')
+    except rz.LidClosed:
+        progress.finish('lid'); return print('[작업기] 덮개가 닫혀 다음 확인 때 이어서 해요', flush=True)
     except rz.Transient:
         progress.finish('offline'); return print('[작업기] 사이트에 닿지 않아 다음 확인 때 해요', flush=True)
     except WorkerError as e:
@@ -255,5 +259,6 @@ def main():
 
 if __name__ == '__main__':
     wp.ytdlp_gap = rz.Spacer(rz.YTDLP_GAP)   # yt-dlp 호출 사이를 띄운다(실제 실행에서만. 테스트는 main()을 바로 불러 기다리지 않는다)
+    rz.lid_closed = watch.lid_closed          # 도는 중에 덮개가 닫히면 그 실행을 끝낸다
     try: main()
     except KeyboardInterrupt: sys.exit('[작업기] 멈췄어요. 다시 실행하면 이어서 해요')

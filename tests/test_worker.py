@@ -376,6 +376,13 @@ class Watch(unittest.TestCase):
         self.assertFalse(watch.parse_battery_low("Now drawing from 'AC Power'\n -InternalBattery-0\t5%; charging"))
         self.assertFalse(watch.parse_battery_low(''))
 
+    def test_lid(self):
+        closed = '      "AppleClamshellCausesSleep" = Yes\n      "AppleClamshellState" = Yes\n'
+        self.assertTrue(watch.parse_lid_closed(closed))
+        self.assertFalse(watch.parse_lid_closed(closed.replace('State" = Yes', 'State" = No')))
+        self.assertFalse(watch.parse_lid_closed(closed.replace('Sleep" = Yes', 'Sleep" = No')))   # 바깥 화면을 물려 덮개를 닫아도 안 자는 맥
+        self.assertFalse(watch.parse_lid_closed(''))                                              # 덮개가 없는 맥·읽기 실패
+
 
 class MediaCleanup(unittest.TestCase):
     """원본 정리: 작업기가 만든 폴더(표식)에서만, 작업이 끝났거나 오래된 영상만 지운다. signals.json은 남긴다"""

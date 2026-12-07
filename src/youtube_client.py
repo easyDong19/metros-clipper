@@ -87,6 +87,7 @@ class YouTube:
     def _send(self, what, fn):
         """요청 하나를 앞 요청과 띄워 보내고 기록한다(reqlog). 실패하면 어느 요청이었는지 오류에 붙여 올린다"""
         if self.spacer: self.spacer.wait()
+        rz.check_lid()   # 덮개가 닫힌 동안에는 보내지 않는다(간격을 기다리는 사이에 닫혔을 수 있다)
         try: return reqlog.call('api', what, fn, why=rz.http_detail)
         except Exception as e:
             e.what = what; raise
