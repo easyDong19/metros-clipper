@@ -4,6 +4,7 @@ cd tests && python test_resilience.py
 끊김은 실패가 아니다(연결을 기다렸다 잇는다). 봇 확인·429는 다시 두드리지 않고 하루 쉰다. 영상이 사라졌으면 실패.
 """
 import datetime as dt, os, subprocess, sys, tempfile, unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'src'))
@@ -183,6 +184,67 @@ class UploadInterrupted(unittest.TestCase):
         self.assertEqual(self.run_upload([HttpErr(429, '')]), ('stop:bot', 1))
         self.assertEqual(self.run_upload([rz.BotBlocked()]), ('stop:bot', 1))
         self.assertEqual(self.run_upload([HttpErr(403, 'forbidden')]), ('stop:upload HttpErr', 1))
+
+
+class LidClosed(unittest.TestCase):
+    """덮개가 닫히면 그 실행을 끝낸다(작업 실패가 아니다). 닫힌 동안에는 유튜브로 요청을 보내지 않고 재시도·기다림도 없다"""
+
+    def closed(self): return mock.patch.object(rz, 'lid_closed', lambda: True)
+
+    def upload(self, error):
+        calls = []
+        class YT:
+            def upload(self, task):
+                calls.append(1); raise error
+        r = wp._youtube_task(YT(), UploadInterrupted.TASK, check=lambda: True, sleep=lambda s: self.fail('기다리지 않는다'))
+        return r, len(calls)
+
+    def tick(self, site, analyze):
+        return wp.tick(site, analyze=analyze, check=lambda: True, sleep=lambda s: self.fail('기다리지 않는다'))
+
+    def test_upload_ends_the_run(self):
+        self.assertEqual(self.upload(rz.LidClosed()), ('stop:lid', 1))
+
+    def test_cut_upload_is_not_retried(self):
+        with self.closed(): self.assertEqual(self.upload(ConnectionResetError()), ('stop:lid', 1))
+
+    def test_limit_still_wins(self):
+        with self.closed(): self.assertEqual(self.upload(HttpErr(400, 'uploadLimitExceeded')), ('stop:limit', 1))
+
+    def test_analysis_is_not_failed(self):
+        def analyze(t): raise rz.LidClosed()
+        site = FakeSite()
+        self.assertEqual(self.tick(site, analyze), 'stop:lid')
+        self.assertEqual(site.sent, [])
+
+    def test_cut_analysis_is_not_retried(self):
+        tries = []
+        def analyze(t): tries.append(1); raise rz.Transient()
+        site = FakeSite()
+        with self.closed(): self.assertEqual(self.tick(site, analyze), 'stop:lid')
+        self.assertEqual((len(tries), site.sent), (1, []))
+
+    def test_cut_report_is_not_retried(self):
+        def report(body): raise ServerError('clip-worker report 연결 실패: URLError')
+        with self.closed(): self.assertEqual(self.tick(FakeSite(report=report), lambda t: {'op': 'report'}), 'stop:lid')
+
+    def test_retrying_gives_up_at_once(self):
+        def cut(): raise TimeoutError()
+        with self.closed(), self.assertRaises(rz.LidClosed):
+            rz.retrying(cut, check=lambda: self.fail('연결을 확인하지 않는다'), sleep=lambda s: self.fail('기다리지 않는다'))
+
+    def test_no_request_leaves_while_closed(self):
+        from youtube_client import YouTube
+        sent = []
+        with self.closed():
+            with self.assertRaises(rz.LidClosed): YouTube(None, None)._send('videos.list', lambda: sent.append('api'))
+            with self.assertRaises(rz.LidClosed): wp._yt(lambda: sent.append('ytdlp'), what=wp.READING)
+        self.assertEqual(sent, [])
+
+    def test_open_lid_sends_as_before(self):
+        from youtube_client import YouTube
+        self.assertEqual(YouTube(None, None)._send('videos.list', lambda: 'ok'), 'ok')
+        self.assertEqual(wp._yt(lambda: 'ok', what=wp.READING), 'ok')
 
 
 class Pacing(unittest.TestCase):

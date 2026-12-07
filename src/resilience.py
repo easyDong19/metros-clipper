@@ -34,6 +34,10 @@ class Transient(Exception):
     """잠깐의 끊김. 연결이 돌아오면 다시 하면 된다"""
 
 
+class LidClosed(Exception):
+    """맥 덮개가 닫혔다. 이번 실행을 끝낸다(작업 실패가 아니다). 다음 확인 때 덮개가 열려 있으면 이어서 한다"""
+
+
 class BotBlocked(Exception):
     """유튜브가 이 맥의 요청을 막았다(봇 확인·429). 하루 쉰다. 메시지는 막힌 요청(영상 정보 읽기·영상 받기)"""
 
@@ -115,6 +119,15 @@ def block_note(e):
     return request_name(what) if what else f'유튜브 API {reason or status}'
 
 
+lid_closed = lambda: False   # 덮개가 닫혔나. 작업기가 켠다(tools/worker.py), 없으면 늘 열린 것으로 본다(테스트·단발 호출)
+
+
+def check_lid():
+    """덮개가 닫혀 있으면 LidClosed. 유튜브로 요청을 보내기 직전에 부른다.
+    덮개가 닫힌 맥은 2~45초씩만 깨어나서, 그 틈에 나간 요청은 끊기고 재시도만 쓴다(2026-12-06)"""
+    if lid_closed(): raise LidClosed()
+
+
 def online(urls=CHECK_URLS, timeout=10):
     """인터넷과 유튜브에 닿으면 True (응답 코드는 따지지 않는다)"""
     for u in urls:
@@ -143,13 +156,15 @@ def retrying(fn, check=online, sleep=time.sleep, retries=RETRIES, say=print):
         try: return fn()
         except Exception as e:
             if not is_network_error(e): raise
+            if lid_closed(): raise LidClosed() from None   # 덮개가 닫혀 끊겼다. 기다리지 않는다
             if i == retries - 1: raise Transient() from None
             sleep(CHECK_EVERY)
             if not wait_online(check, sleep, say=say): raise Transient() from None
 
 
 def stop_reason(check=online):
-    """끊김으로 멈출 때의 결과: 인터넷이 없으면 offline, 있는데도 계속 실패하면 download"""
+    """끊김으로 멈출 때의 결과: 덮개가 닫혔으면 lid, 인터넷이 없으면 offline, 있는데도 계속 실패하면 download"""
+    if lid_closed(): return 'stop:lid'
     return 'stop:offline' if not check() else 'stop:download'
 
 

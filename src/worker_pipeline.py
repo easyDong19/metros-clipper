@@ -57,6 +57,7 @@ def _yt(fn, what=''):
         return rz.ytdlp_detail(e) if _is_ytdlp(e) else {}
     gap = ytdlp_gap
     if gap: gap.wait()
+    rz.check_lid()   # 덮개가 닫힌 동안에는 보내지 않는다
     try: return _yt_call(fn, what, why)
     finally:
         if gap: gap.done()
@@ -230,7 +231,7 @@ def analyze_task(task, analyze_video=analyze_video, channel_of=channel_of):
 
 def tick(client, analyze=analyze_task, youtube=None, check=rz.online, sleep=time.sleep):
     """한 번 묻고 처리한다. 돌려주는 값: idle · report:<상태> · rejected · fail · upload:<n/m> · takedown:<n>
-    · stop:<이유>(이번 실행을 멈춤: offline·download·bot·lease·limit·quota 등) · skip:<종류>
+    · stop:<이유>(이번 실행을 멈춤: offline·download·bot·lease·limit·quota·lid 등) · skip:<종류>
     끊김은 실패로 치지 않는다. 연결을 기다렸다 잇고, 안 되면 stop으로 멈춰 다음 실행에서 잇는다"""
     task = client.claim(youtube_ready=youtube is not None)['task']
     if task is None: return 'idle'
@@ -245,6 +246,8 @@ def tick(client, analyze=analyze_task, youtube=None, check=rz.online, sleep=time
         finally: progress.step(None)   # 분석이 어떻게 끝나든 진행 막대를 지운다
     except rz.Transient:
         return rz.stop_reason(check)
+    except rz.LidClosed:
+        return 'stop:lid'   # 작업은 그대로 둔다. 다음 실행에서 다시 받는다
     except rz.BotBlocked as e:
         _note_block(e); return 'stop:bot'
     except WorkerStop as e:
@@ -260,6 +263,8 @@ def tick(client, analyze=analyze_task, youtube=None, check=rz.online, sleep=time
         return f"report:{status}"
     except rz.Transient:
         return 'stop:offline'
+    except rz.LidClosed:
+        return 'stop:lid'
     except ConflictError:
         return 'stop:lease'  # 오래 끊겨 임대가 끝났다. 다음 실행에서 다시 받으면 신호 캐시로 금방 끝난다
     except RejectedError as e:
@@ -284,6 +289,8 @@ def _youtube_task(youtube, task, check=rz.online, sleep=time.sleep):
             return 'stop:quota'
         except VideoGone:
             return f'stop:{task["kind"]} VideoGone'
+        except rz.LidClosed:
+            return 'stop:lid'
         except Exception as e:
             kind = rz.classify_upload_error(e)
             if kind == 'limit': progress.update(stop_note=rz.http_reason(e)[1] or None)  # 어느 한도인지(상태 창)
@@ -292,6 +299,7 @@ def _youtube_task(youtube, task, check=rz.online, sleep=time.sleep):
             if kind != 'transient':
                 if isinstance(e, WorkerError): print(f'[작업기] {e}', flush=True)  # 사이트가 준 까닭(토큰은 없다)
                 return f'stop:{task["kind"]} {type(e).__name__}'
+            if rz.lid_closed(): return 'stop:lid'   # 덮개가 닫혀 끊겼다. 기다리지도 다시 하지도 않는다
             if i == rz.RETRIES - 1: return rz.stop_reason(check)
             sleep(rz.CHECK_EVERY)
             if not rz.wait_online(check, sleep): return 'stop:offline'
