@@ -119,7 +119,7 @@ STOPS = {
 # 유튜브가 한도 오류에 붙여 주는 이유 → 어느 한도인지
 LIMITS = {'uploadLimitExceeded': '유튜브 채널 업로드 한도', 'quotaExceeded': '유튜브 API 하루 할당량',
           'dailyLimitExceeded': '유튜브 API 하루 할당량'}
-PLAIN_STOPS = ('limit', 'quota', 'bot', 'download', 'offline', 'lease', 'lid')
+PLAIN_STOPS = ('limit', 'quota', 'bot', 'download', 'offline', 'lease', 'lid', 'site')
 
 
 def stop_from_results(results, note=None, full=False):

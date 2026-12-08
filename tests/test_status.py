@@ -411,7 +411,7 @@ class Stops(unittest.TestCase):
         self.assertEqual(f(['upload:28/28', 'stop:limit', 'sync:gone 0, rename 0'], note='uploadLimitExceeded'),
                          {'code': 'limit', 'detail': 'uploadLimitExceeded'})
         self.assertEqual(f(['stop:limit']), {'code': 'limit'})
-        for code in ('quota', 'bot', 'download', 'offline', 'lease', 'lid'):
+        for code in ('quota', 'bot', 'download', 'offline', 'lease', 'lid', 'site'):
             self.assertEqual(f(['report:done', f'stop:{code}']), {'code': code})
         self.assertEqual(f(['stop:upload VideoGone']), {'code': 'gone'})
         self.assertEqual(f(['stop:upload HttpError']), {'code': 'error', 'detail': 'HttpError'})

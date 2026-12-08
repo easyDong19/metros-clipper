@@ -135,6 +135,26 @@ class TickInterrupted(unittest.TestCase):
         self.assertEqual(self.tick(site, analyze, online=True), 'stop:download')   # 인터넷은 되는데 계속 못 받음
         self.assertEqual(site.sent, [])
 
+    def test_claim_cut_then_ok(self):
+        """claim이 한 번 끊겨도 기다렸다 다시 묻는다(12/8 06:14에는 바로 '사이트 오류'로 끝났다)"""
+        from clip_worker_client import ServerError
+        tries = []
+        class Site(FakeSite):
+            def claim(self, youtube_ready, analyze=True):
+                tries.append(1)
+                if len(tries) == 1: raise ServerError('clip-worker claim 연결 실패: TimeoutError')
+                return {'task': None}
+        self.assertEqual(self.tick(Site(), lambda t: {'op': 'report'}), 'idle')
+        self.assertEqual(len(tries), 2)
+
+    def test_claim_keeps_failing(self):
+        """계속 안 되면 인터넷이 끊겼으면 offline, 인터넷은 되는데 사이트만 안 되면 site로 멈춘다(예외로 끝내지 않는다)"""
+        from clip_worker_client import ServerError
+        class Site(FakeSite):
+            def claim(self, youtube_ready, analyze=True): raise ServerError('clip-worker claim HTTP 503')
+        self.assertEqual(self.tick(Site(), lambda t: {'op': 'report'}, online=False), 'stop:offline')
+        self.assertEqual(self.tick(Site(), lambda t: {'op': 'report'}, online=True), 'stop:site')
+
     def test_bot_block_stops_without_fail(self):
         def analyze(t): raise rz.BotBlocked()
         site = FakeSite()
@@ -201,6 +221,12 @@ class LidClosed(unittest.TestCase):
 
     def tick(self, site, analyze):
         return wp.tick(site, analyze=analyze, check=lambda: True, sleep=lambda s: self.fail('기다리지 않는다'))
+
+    def test_claim_cut_with_lid_closed_ends_the_run(self):
+        from clip_worker_client import ServerError
+        class Site(FakeSite):
+            def claim(self, youtube_ready, analyze=True): raise ServerError('clip-worker claim 연결 실패: TimeoutError')
+        with self.closed(): self.assertEqual(self.tick(Site(), lambda t: {'op': 'report'}), 'stop:lid')
 
     def test_upload_ends_the_run(self):
         self.assertEqual(self.upload(rz.LidClosed()), ('stop:lid', 1))
@@ -317,6 +343,7 @@ class Summary(unittest.TestCase):
         self.assertIn('한도', w.watch_summary(['upload:40/40', 'stop:limit']))
         self.assertIn('12-05 10:54부터', w.watch_summary(['stop:limit'], rest_until='12-05 10:54'))   # 채널 한도는 언제부터인지
         self.assertIsNone(w.watch_summary(['stop:offline']))              # 끊김은 조용히 다음 확인 때 잇는다
+        self.assertIn('사이트', w.watch_summary(['stop:site']))            # 인터넷은 되는데 사이트만 계속 안 됨
 
 
 if __name__ == '__main__':

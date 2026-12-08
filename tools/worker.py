@@ -129,6 +129,7 @@ def watch_summary(results, rest_until=None):
     if 'stop:bot' in results: parts.append('유튜브가 요청을 잠시 막아서 24시간 쉬고 이어서 해요')
     if 'stop:download' in results:
         parts.append('영상을 받지 못해 다음 확인 때 다시 해요. 계속되면 yt-dlp를 업데이트해 주세요')
+    if 'stop:site' in results: parts.append('사이트가 계속 응답하지 않아 다음 확인 때 다시 해요')
     reviews = results.count('report:review')
     if reviews: parts.append(f'확인이 필요한 경기 {reviews}개: 사이트 경기 관리에서 올릴지 골라 주세요')
     if fails: parts.append(f'작업 {fails}개가 실패했어요. 사이트 경기 관리에서 확인해 주세요')

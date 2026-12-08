@@ -232,9 +232,11 @@ def analyze_task(task, analyze_video=analyze_video, channel_of=channel_of):
 
 def tick(client, analyze=analyze_task, youtube=None, check=rz.online, sleep=time.sleep):
     """한 번 묻고 처리한다. 돌려주는 값: idle · report:<상태> · rejected · fail · upload:<n/m> · takedown:<n>
-    · stop:<이유>(이번 실행을 멈춤: offline·download·bot·lease·limit·quota·lid 등) · skip:<종류>
+    · stop:<이유>(이번 실행을 멈춤: offline·site·download·bot·lease·limit·quota·lid 등) · skip:<종류>
     끊김은 실패로 치지 않는다. 연결을 기다렸다 잇고, 안 되면 stop으로 멈춰 다음 실행에서 잇는다"""
-    task = client.claim(youtube_ready=youtube is not None, analyze=can_analyze())['task']
+    try: task = rz.retrying(lambda: client.claim(youtube_ready=youtube is not None, analyze=can_analyze()), check=check, sleep=sleep)['task']
+    except rz.Transient: return 'stop:site' if check() else 'stop:offline'   # 인터넷은 되는데 사이트만 계속 안 되면 site
+    except rz.LidClosed: return 'stop:lid'
     if task is None: return 'idle'
     progress.claimed(task)
     if task['kind'] in ('upload', 'takedown'):
