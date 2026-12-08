@@ -390,6 +390,27 @@ class Watch(unittest.TestCase):
         self.assertFalse(watch.parse_lid_closed(closed.replace('Sleep" = Yes', 'Sleep" = No')))   # 바깥 화면을 물려 덮개를 닫아도 안 자는 맥
         self.assertFalse(watch.parse_lid_closed(''))                                              # 덮개가 없는 맥·읽기 실패
 
+    def test_dark_wake(self):
+        """덮개가 닫혀 잠든 맥은 화면 없이 잠깐씩 깨어난다(pmset 기록의 DarkWake). 그 틈의 기능 목록에는 Graphics가 없다"""
+        self.assertTrue(watch.parse_dark_wake('Current System Capabilities are: CPU Network \nCurrent Power State: 4\n'))
+        self.assertFalse(watch.parse_dark_wake('Current System Capabilities are: CPU Graphics Audio Network \nCurrent Power State: 4\n'))
+        self.assertFalse(watch.parse_dark_wake(''))                       # 읽기 실패
+
+    def test_dark_wake_counts_as_closed_lid(self):
+        """12/7 밤: 덮개를 닫은 뒤 DarkWake 틈에 돈 확인이 덮개 검사를 그냥 지나갔다. 화면 없이 깨어났으면 닫힌 것으로 본다"""
+        from unittest import mock
+        outs = {'ioreg': '"AppleClamshellCausesSleep" = Yes\n"AppleClamshellState" = No\n',
+                'pmset': 'Current System Capabilities are: CPU Network \n'}
+        with mock.patch.object(watch, '_read', lambda cmd: outs[cmd[0]]):
+            self.assertTrue(watch.lid_closed())
+            self.assertEqual(watch.wake_note(), '덮개 No · CPU Network')
+            outs['pmset'] = 'Current System Capabilities are: CPU Graphics Audio Network \n'
+            self.assertFalse(watch.lid_closed())
+            self.assertEqual(watch.wake_note(), '덮개 No · CPU Graphics Audio Network')
+            outs['ioreg'] = outs['pmset'] = ''
+            self.assertFalse(watch.lid_closed())
+            self.assertEqual(watch.wake_note(), '덮개 ? · ?')
+
 
 class AnalyzeOnPower(unittest.TestCase):
     """배터리로 돌 때는 분석을 받지 않는다(사이트 ADR-0061). 물어볼 때마다 전원을 본다"""
