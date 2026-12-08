@@ -143,18 +143,42 @@ def parse_on_battery(out):
     return "'Battery Power'" in out
 
 
+def _read(cmd):
+    """명령 출력. 실행하지 못하면 ''"""
+    try: return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError): return ''
+
+
+IOREG_LID = ['ioreg', '-r', '-k', 'AppleClamshellState', '-d', '1']
+SYSTEM_STATE = ['pmset', '-g', 'systemstate']
+
+
 def lid_closed():
-    """맥 덮개가 닫혀 있으면 True. 덮개가 없는 맥이거나 확인할 수 없으면 False"""
-    try:
-        out = subprocess.run(['ioreg', '-r', '-k', 'AppleClamshellState', '-d', '1'], capture_output=True, text=True, check=False,
-                             timeout=10).stdout
-    except (OSError, subprocess.SubprocessError): return False
-    return parse_lid_closed(out)
+    """덮개가 닫혔거나, 잠든 맥이 화면 없이 잠깐 깨어난 틈(DarkWake)이면 True. 덮개가 없는 맥이거나 확인할 수 없으면 False.
+    12/7 밤 덮개를 닫은 뒤 DarkWake 틈에 돈 확인이 ioreg 검사만으로는 걸러지지 않았다"""
+    return parse_lid_closed(_read(IOREG_LID)) or parse_dark_wake(_read(SYSTEM_STATE))
 
 
 def parse_lid_closed(out):
     """ioreg 출력 → 덮개가 닫혔나. 바깥 화면을 물려 덮개를 닫아도 잠들지 않는 맥(AppleClamshellCausesSleep = No)은 열린 것으로 본다"""
     return '"AppleClamshellState" = Yes' in out and '"AppleClamshellCausesSleep" = No' not in out
+
+
+def parse_dark_wake(out):
+    """pmset -g systemstate 출력 → 화면 없이 깨어났나(기능 목록에 Graphics가 없다). 읽지 못하면 False"""
+    caps = _capabilities(out)
+    return caps is not None and 'Graphics' not in caps.split()
+
+
+def _capabilities(out):
+    m = re.search(r'Capabilities are:(.*)', out)
+    return m.group(1).strip() if m else None
+
+
+def wake_note():
+    """로그에 남길 지금 맥 상태: '덮개 No · CPU Graphics Audio Network'. 읽지 못한 값은 ?"""
+    m = re.search(r'"AppleClamshellState" = (\w+)', _read(IOREG_LID))
+    return f"덮개 {m.group(1) if m else '?'} · {_capabilities(_read(SYSTEM_STATE)) or '?'}"
 
 
 def keep_awake():

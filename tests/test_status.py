@@ -193,7 +193,7 @@ class WorkerEnds(unittest.TestCase):
         from clip_worker_client import ServerError
         import gc
         w = self.w
-        seen = self.seen = {'hello': 0, 'runner': 0, 'naps': []}
+        seen = self.seen = {'hello': 0, 'runner': 0, 'naps': [], 'printed': []}
         answers = list(online) if isinstance(online, list) else None
         class TransportError(Exception): pass      # google.auth의 연결 오류와 같은 이름
         class Client:
@@ -214,12 +214,13 @@ class WorkerEnds(unittest.TestCase):
         with mock.patch.object(w, 'ROOT', self.dir.name), mock.patch.object(sys, 'argv', argv or self.argv), \
              mock.patch.object(w.watch, 'battery_low', lambda: battery_low), mock.patch.object(w.rz, 'online', is_online), \
              mock.patch.object(w.watch, 'lid_closed', lambda: lid_closed, create=True), \
+             mock.patch.object(w.watch, 'wake_note', lambda: '덮개 No · CPU Graphics', create=True), \
              mock.patch.object(w.watch, 'on_battery', lambda: on_battery, create=True), \
              mock.patch.object(w, 'nap', seen['naps'].append, create=True), \
              mock.patch.object(w.watch, 'keep_awake', lambda: None), mock.patch.object(w, 'notify', lambda *a: None), \
              mock.patch.object(w, 'WorkerClient', Client), mock.patch.object(w, 'youtube_runner', fake_runner), \
              mock.patch.object(w.wp, 'run_all', run_all or (lambda *a, **k: [])), mock.patch.object(w.wp, 'sweep_media', lambda: 0), \
-             mock.patch('builtins.print', lambda *a, **k: None):
+             mock.patch('builtins.print', lambda *a, **k: seen['printed'].append(' '.join(map(str, a)))):
             try: w.main()
             except (SystemExit, KeyError): pass
         # 끝난 실행이 쥐고 있던 잠금 파일을 놓는다(실제로는 실행마다 프로세스가 다르다). 던진 예외가 그 실행의 프레임을 붙잡고 있다
@@ -257,6 +258,11 @@ class WorkerEnds(unittest.TestCase):
         s = self.run_main(lid_closed=True)
         self.assertEqual(s['stop'], {'code': 'lid'}); self.assertTrue(s['finished_at'])
         self.assertEqual((self.seen['hello'], self.seen['runner']), (0, 0))
+
+    def test_watch_logs_the_wake_state(self):
+        """덮개 검사를 지나간 실행도 그때 읽은 값을 로그에 남긴다(다음에 같은 일이 생기면 원인을 보려고)"""
+        self.run_main()
+        self.assertIn('[작업기] 맥 상태: 덮개 No · CPU Graphics', self.seen['printed'])
 
     def test_lid_closing_at_the_start_ends_the_run(self):
         from unittest import mock

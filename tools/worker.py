@@ -185,7 +185,8 @@ def main():
                     detail=None, resume_at=None, current_game=None, next_check=watch.next_check(started) if a.watch else None)
     wp.can_analyze = (lambda: not watch.on_battery()) if a.watch else (lambda: True)   # 확인 모드는 전원이 연결됐을 때만 분석한다
     if a.watch:   # 건너뛴 까닭도 상태 창에 남긴다
-        if watch.lid_closed():   # 덮개가 닫힌 맥은 예약 시각에 잠깐만 깨어난다. 그 틈에는 아무것도 묻지 않는다
+        print(f'[작업기] 맥 상태: {watch.wake_note()}', flush=True)   # 덮개 검사를 지나가도 그때 읽은 값을 남긴다
+        if watch.lid_closed():   # 덮개가 닫힌 맥은 예약 시각에 화면 없이 잠깐만 깨어난다. 그 틈에는 아무것도 묻지 않는다
             progress.finish('lid'); return print('[작업기] 덮개가 닫혀 있어 다음 확인 때 해요', flush=True)
         if watch.battery_low():
             progress.finish('battery'); return print('[작업기] 배터리가 20% 미만이라 다음 확인 때 해요', flush=True)
