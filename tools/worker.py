@@ -230,8 +230,12 @@ def main():
             except Exception as e: print(f'[작업기] 남은 기록 정리는 다음 실행 때: {type(e).__name__}', flush=True)
         results = wp.run_all(client, youtube=runner, pause=lambda: rest(rz.DOWNLOAD_PAUSE, '쉬는 중'))
         full = len(results) >= wp.MAX_TASKS_PER_RUN
-        if not (results and results[-1].startswith(('stop:', 'skip:'))) and wp.can_analyze():   # 이미 올린 경기의 상대 타석 북마크
-            results += wp.fill_marks(client, pause=lambda: rest(rz.DOWNLOAD_PAUSE, '쉬는 중'))
+        # 이미 올린 경기의 상대 타석 북마크: 확인 모드에서, 우리 작업이 멈추지 않고 다 끝났고 분석할 수 있을 때만
+        if a.watch and not full and not (results and results[-1].startswith(('stop:', 'skip:'))) and wp.can_analyze():
+            try: results += wp.fill_marks(client, pause=lambda: rest(rz.DOWNLOAD_PAUSE, '쉬는 중'))
+            except (AuthError, ContractError, rz.LidClosed): raise
+            except Exception as e:   # 채우기 오류로 이번 실행의 맞추기·알림·정리를 놓치지 않는다(종류만 남긴다)
+                print(f'[작업] 북마크 채우기 건너뜀: {type(e).__name__}', flush=True)
         if 'stop:bot' in results: cooldown.start(what=progress.load().get('stop_note'))
         if 'stop:limit' in results and progress.load().get('stop_note') == rz.CHANNEL_LIMIT:
             upload_rest.start(until=rz.upload_slot_at(reqlog.rows()), what=rz.CHANNEL_LIMIT)

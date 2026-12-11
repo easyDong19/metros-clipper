@@ -208,6 +208,12 @@ class OpponentReport(unittest.TestCase):
         self.assertNotIn('opponent', r)
         self.assertEqual(r['clips'], report_from_pas('job-1', 'AssocVid001', rec, aligned(rec), 0.6, [], 'top')['clips'])
 
+    def test_opponent_bad_shape_is_logged(self):
+        def bad(video_id, rec, opp_rec=None): return dict(fake_analyze(video_id, rec), opponent=dict(res=[], cost='x'))
+        with quiet() as out: r = wp.analyze_task(TASK_WITH_OPP, analyze_video=bad, channel_of=ok_channel)
+        self.assertIn('[작업] 상대 타석 건너뜀: TypeError', out.getvalue())
+        self.assertNotIn('opponent', r)
+
     def test_opponent_order_mismatch_is_dropped(self):
         # marks_from_pas가 ValueError(순서 다름)면 report에 opponent가 없다
         def swapped(video_id, rec, opp_rec=None):
@@ -335,6 +341,15 @@ class FillMarks(unittest.TestCase):
         fake = FakeMarkSite([MARK_TASK])
         with quiet(): self.assertEqual(wp.fill_marks(fake, analyze_video=av, channel_of=lambda v: 'UCsomebodyelse0000000000'), ['marks:none'])
         self.assertEqual((called, fake.sent), ([], []))
+        self.assertFalse(os.path.exists(os.path.join(wp.ROOT, 'out_AssocVid001')))   # 받지 않을 영상의 폴더를 만들지 않는다
+
+    def test_cached_video_skips_channel_request(self):  # 신호 캐시가 있으면 받을 것이 없어 채널을 묻지 않는다(유튜브 요청 0)
+        cached = os.path.join(wp.ROOT, 'out_AssocVid001'); os.makedirs(cached)
+        open(os.path.join(cached, 'signals.json'), 'w').close()
+        def no_channel(v): self.fail('캐시가 있는 영상은 채널을 묻지 않는다')
+        fake = FakeMarkSite([MARK_TASK])
+        with quiet(): self.assertEqual(wp.fill_marks(fake, analyze_video=fake_analyze_with_opp, channel_of=no_channel), ['marks:ok'])
+        self.assertEqual(len(fake.sent), 1)
 
     def test_pause_only_after_download(self):          # signals.json 캐시가 있으면 pause를 부르지 않는다
         log = []

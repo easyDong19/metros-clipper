@@ -260,6 +260,31 @@ class WorkerEnds(unittest.TestCase):
         self.run_main(run_all=lambda *a, **k: ['report:uploading', 'stop:bot'], fill_marks=fill)   # 마지막: 24시간 쉬기가 남는다
         self.assertEqual(calls, [True])
 
+    def test_no_fill_marks_while_own_work_is_left(self):
+        """한 번에 처리하는 작업 수를 채웠으면(우리 클립 작업이 남음) 채우지 않는다. 손으로 돌릴 때(--game 포함)도 채우지 않는다"""
+        calls = []
+        def fill(*a, **k): calls.append(1); return []
+        full = ['report:uploading'] * self.w.wp.MAX_TASKS_PER_RUN
+        self.assertEqual(self.run_main(run_all=lambda *a, **k: list(full), fill_marks=fill)['stop'], {'code': 'more'})
+        self.run_main(run_all=lambda *a, **k: ['report:uploading'], fill_marks=fill, argv=[x for x in self.argv if x != '--watch'])
+        self.assertEqual(calls, [])
+
+    def test_fill_marks_error_does_not_end_the_run(self):
+        """채우기에서 예상 못 한 오류가 나도 재생목록 맞추기·알림·정리는 그대로 한다"""
+        synced = []
+        class Runner:
+            def settle_all(self): pass
+            def sync(self, force=False): synced.append(force); return 'sync:ok'
+        def boom(*a, **k): raise KeyError('x')
+        s = self.run_main(run_all=lambda *a, **k: ['upload:3/3'], runner=Runner(), fill_marks=boom)
+        self.assertEqual(synced, [True])
+        self.assertEqual(s['stop'], {'code': 'done'})
+        self.assertIn('[작업] 북마크 채우기 건너뜀: KeyError', self.seen['printed'])
+
+    def test_lid_closing_in_fill_marks_ends_the_run(self):
+        def lid(*a, **k): raise self.w.rz.LidClosed()
+        self.assertEqual(self.run_main(fill_marks=lid)['stop'], {'code': 'lid'})
+
     def test_marks_bot_block_rests_like_analysis(self):
         def blocked(*a, **k):
             progress.update(stop_note='영상 받기'); return ['stop:bot']

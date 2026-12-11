@@ -253,7 +253,8 @@ def analyze_task(task, analyze_video=analyze_video, channel_of=channel_of):
         print(f'[작업] {vid} 비용/타석 {r["cost"] / max(len(rec), 1):.2f}', flush=True)
         if r.get('opponent'):
             try: print(f'[작업] {vid} 상대 비용/타석 {r["opponent"]["cost"] / max(len(opp_rec), 1):.2f}', flush=True)
-            except Exception: r['opponent'] = None   # 상대 결과 모양이 틀리면 상대 쪽만 버린다
+            except Exception as e:   # 상대 결과 모양이 틀리면 상대 쪽만 버린다
+                print(f'[작업] 상대 타석 건너뜀: {type(e).__name__}', flush=True); r['opponent'] = None
         if best is None or r['cost'] < best[1]['cost']: best = (vid, r)
     vid, r = best
     report = report_from_pas(task['job_id'], vid, rec, r['res'], r['cost'], r['freezes'], r['team_row'])
@@ -386,10 +387,11 @@ def _fill_one(client, task, analyze_video, channel_of, check, sleep):
     vid, fresh = task['source_video_id'], False
     try:
         try:
-            if channel_of(vid) != ASSOCIATION_CHANNEL_ID: return 'marks:none', False
             rec, opp = record_from_task(task), record_from_task(task, 'opponent')
             if not opp: return 'marks:none', False
-            fresh = not os.path.exists(os.path.join(video_dir(vid), 'signals.json'))
+            fresh = not os.path.exists(os.path.join(ROOT, f'out_{vid}', 'signals.json'))
+            # 채널 확인은 영상 받기를 지키는 규칙이다. 캐시가 있으면 받을 것이 없어 유튜브에 묻지 않는다
+            if fresh and channel_of(vid) != ASSOCIATION_CHANNEL_ID: return 'marks:none', False
             r = rz.retrying(lambda: analyze_video(vid, rec, opp), check=check, sleep=sleep)
         finally: progress.step(None)
         if not r.get('opponent'): return 'marks:none', fresh
