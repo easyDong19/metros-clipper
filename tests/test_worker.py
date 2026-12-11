@@ -114,6 +114,22 @@ class Pipeline(unittest.TestCase):
             wp.analyze_task(none, analyze_video=lambda v, r: None, channel_of=lambda v: wp.ASSOCIATION_CHANNEL_ID)
 
 
+class AlignOpponent(unittest.TestCase):
+    def test_uses_other_row_without_drop_or_sides(self):
+        from unittest import mock
+        calls = {}
+        def seg(rows, tr, cuts, sm, em, drop_foreign=True): calls['seg'] = (tr, drop_foreign); return ['pa']
+        def align(pas, rec, rows, known_sides='unset'): calls['known'] = known_sides; return (['r'], 1.5, 'x')
+        with mock.patch.object(wp.m, 'segment', seg), mock.patch.object(wp.m, 'align', align), \
+             mock.patch.object(wp.m, 'health', lambda rows: dict(cuts=[], starts_mid=False, ends_mid=False, freezes=[])), \
+             mock.patch.object(wp.m, 'mask_long_freezes', lambda rows, hl: (rows, [])):
+            self.assertEqual(wp.align_opponent([], [{'x': 1}], 'top'), (['r'], 1.5))
+        self.assertEqual(calls, {'seg': ('bot', False), 'known': None})
+
+    def test_none_when_no_pas_or_empty_record(self):   # Review Focus 2
+        self.assertIsNone(wp.align_opponent([], [], 'top'))
+
+
 class FakeServer(http.server.BaseHTTPRequestHandler):
     status, body, seen = 200, {}, []
 

@@ -386,7 +386,7 @@ def _fill_unlit_start(hs):
     return hs
 
 
-def segment(rows, team_row, cuts=(), starts_mid=False, ends_mid=False):
+def segment(rows, team_row, cuts=(), starts_mid=False, ends_mid=False, drop_foreign=True):
     n = len(rows); dt = STEP_SEC
     t = [r['t'] for r in rows]
     # 공격 표시등: 10초 미만으로 바뀌었다 돌아오는 건 기록원 실수로 보고 무시
@@ -513,8 +513,9 @@ def segment(rows, team_row, cuts=(), starts_mid=False, ends_mid=False):
         k = next((q for q in range(n) if t[q] >= p0['start']), n - 1)
         while k > 0 and hs[k - 1] == hs[k]: k -= 1
         return k >= 2 and min(rows[k - 1]['O'], rows[k - 2]['O']) == 2
+    # drop_foreign=False: 상대 쪽 타석(우리 유니폼 기준으로 맞춘 규칙이라 상대 줄에선 진짜 반 이닝을 버림)
     drop = set()
-    for inn in {p['inning'] for p in mine}:
+    for inn in ({p['inning'] for p in mine} if drop_foreign else ()):
         g = [p for p in mine if p['inning'] == inn]
         if len(g) >= 2 and sum(1 for p in g if p.get('foreign')) / len(g) >= 0.6 and not normal_switch(g[0]): drop.add(inn)
     if drop: print('상대 유니폼으로 보여 제외한 반 이닝 시각:', [hms(p['start']) for p in mine if p['inning'] in drop])

@@ -119,6 +119,20 @@ def run_alignment(rows, rec, known=None):
     return hl, best
 
 
+def align_opponent(rows, opp_rec, team_row):
+    """우리 줄(team_row)의 반대 줄로 상대 타석을 맞춘다. (정렬 결과, 비용) 또는 타석을 못 찾으면 None.
+    상대 유니폼 제외 규칙을 쓰지 않고(drop_foreign=False) 좌우타 DB도 쓰지 않는다(known_sides=None)"""
+    if not opp_rec: return None
+    tr = 'bot' if team_row == 'top' else 'top'
+    hl = m.health(rows); cuts = [c['t'] for c in hl['cuts']]
+    rows, extra = m.mask_long_freezes(rows, hl); cuts = sorted(cuts + extra)
+    with contextlib.redirect_stdout(io.StringIO()):
+        pas = m.segment(rows, tr, cuts, hl['starts_mid'], hl['ends_mid'], drop_foreign=False)
+        if not pas: return None
+        res, cost, _ = m.align(pas, opp_rec, rows, known_sides=None)
+    return res, cost
+
+
 def known_sides():
     """좌/우타 DB(로컬 전용 data/sides_db.json)를 읽기만 한다. 미검증 결과로 DB를 고치지 않는다"""
     db = m.load_db(os.path.join(ROOT, 'data', 'sides_db.json'))
