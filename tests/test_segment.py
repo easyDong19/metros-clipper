@@ -2,7 +2,7 @@
 
 cd tests && python test_segment.py
 """
-import os, sys, unittest
+import contextlib, io, os, sys, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'src'))
@@ -86,7 +86,8 @@ class ForeignHalf(unittest.TestCase):
         return rows
 
     def test_default_drops_foreign_half(self):
-        pas = m.segment(self.rows(), 'bot')
+        with contextlib.redirect_stdout(io.StringIO()):   # 제외한 반 이닝 시각 안내는 테스트 출력에 섞지 않는다
+            pas = m.segment(self.rows(), 'bot')
         self.assertEqual(sorted(set(innings(pas, 'bot'))), [1, 2])          # 2회가 빠져 3회가 2회로 당겨진다
 
     def test_drop_foreign_false_keeps_half(self):
@@ -102,7 +103,8 @@ class ForeignHalfRealSignals(unittest.TestCase):
         hl = m.health(rows); cuts = [c['t'] for c in hl['cuts']]
         rows, extra = m.mask_long_freezes(rows, hl); cuts = sorted(cuts + extra)
         n = lambda tr, d: len({p['inning'] for p in m.segment(rows, tr, cuts, hl['starts_mid'], hl['ends_mid'], drop_foreign=d)})
-        diff = [n(tr, False) - n(tr, True) for tr in ('top', 'bot')]
+        with contextlib.redirect_stdout(io.StringIO()):
+            diff = [n(tr, False) - n(tr, True) for tr in ('top', 'bot')]
         self.assertEqual(sorted(diff), [0, 1])
 
 

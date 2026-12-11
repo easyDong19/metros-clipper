@@ -3,7 +3,7 @@
 cd tests && python test_worker.py
 계약: metros 저장소 docs/superpowers/plans/2026-11-30-at-bat-clips.md, ADR-0052.
 """
-import http.server, json, os, sys, threading, unittest
+import contextlib, http.server, io, json, os, sys, threading, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'src'))
@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.join(ROOT, 'src'))
 import metros_clipper as m  # noqa: E402
 from clip_worker_client import AuthError, ConflictError, ContractError, RejectedError, ServerError, WorkerClient  # noqa: E402
 from record_from_task import record_from_task  # noqa: E402
-from report_from_pas import report_from_pas, video_issue  # noqa: E402
+from report_from_pas import marks_from_pas, report_from_pas, video_issue  # noqa: E402
 import watch  # noqa: E402
 import worker_pipeline as wp  # noqa: E402
 
@@ -95,7 +95,7 @@ class Pipeline(unittest.TestCase):
         costs = {'WrongGame01': 9.0, 'AssocVid001': 0.6}
         seen = []
 
-        def fake_analyze(video_id, rec):
+        def fake_analyze(video_id, rec, opp_rec=None):
             seen.append(video_id)
             return dict(res=aligned(rec), cost=costs[video_id], freezes=[], team_row='top')
 
@@ -106,12 +106,12 @@ class Pipeline(unittest.TestCase):
 
     def test_channel_not_allowed(self):
         with self.assertRaises(wp.ChannelNotAllowed):
-            wp.analyze_task(TASK, analyze_video=lambda v, r: None, channel_of=lambda v: 'UCsomebodyelse0000000000')
+            wp.analyze_task(TASK, analyze_video=lambda v, r, o=None: None, channel_of=lambda v: 'UCsomebodyelse0000000000')
 
     def test_no_association_video(self):
         none = json.loads(json.dumps(TASK)); none['videos'] = none['videos'][1:]
         with self.assertRaises(wp.NoAssociationVideo):
-            wp.analyze_task(none, analyze_video=lambda v, r: None, channel_of=lambda v: wp.ASSOCIATION_CHANNEL_ID)
+            wp.analyze_task(none, analyze_video=lambda v, r, o=None: None, channel_of=lambda v: wp.ASSOCIATION_CHANNEL_ID)
 
 
 class AlignOpponent(unittest.TestCase):
@@ -128,6 +128,96 @@ class AlignOpponent(unittest.TestCase):
 
     def test_none_when_no_pas_or_empty_record(self):   # Review Focus 2
         self.assertIsNone(wp.align_opponent([], [], 'top'))
+
+    def test_none_when_segment_finds_no_pas(self):
+        from unittest import mock
+        called = []
+        with mock.patch.object(wp.m, 'segment', lambda *a, **k: []), \
+             mock.patch.object(wp.m, 'align', lambda *a, **k: called.append(1)), \
+             mock.patch.object(wp.m, 'health', lambda rows: dict(cuts=[], starts_mid=False, ends_mid=False, freezes=[])), \
+             mock.patch.object(wp.m, 'mask_long_freezes', lambda rows, hl: (rows, [])):
+            self.assertIsNone(wp.align_opponent([], [{'x': 1}], 'top'))
+        self.assertEqual(called, [])
+
+
+Q1, Q2 = ('00000000-0000-0000-0000-0000000000a%d' % i for i in (1, 2))
+OPP_RECORD = {
+    'batters': [{'player_id': Q1, 'name': '상대하나', 'number': '10', 'batting_order': 1, 'batting_seq': 0},
+                {'player_id': Q2, 'name': '상대둘', 'number': None, 'batting_order': 2, 'batting_seq': 0}],
+    'plate_appearances': [
+        {'pa_no': 1, 'player_id': Q1, 'inning': 1, 'inning_seq': 0, 'result': '4구', 'is_hit': False},
+        {'pa_no': 2, 'player_id': Q2, 'inning': 1, 'inning_seq': 0, 'result': '유플', 'is_hit': False}]}
+TASK_WITH_OPP = dict(TASK, record=dict(TASK['record'], opponent=OPP_RECORD))
+OPP_REC = record_from_task(TASK_WITH_OPP, 'opponent')
+ok_channel = lambda v: wp.ASSOCIATION_CHANNEL_ID  # noqa: E731
+
+
+def quiet():
+    """작업 로그(print)를 테스트 출력에 섞지 않는다. 받은 글은 .getvalue()로 본다"""
+    return contextlib.redirect_stdout(io.StringIO())
+
+
+def fake_analyze(video_id, rec, opp_rec=None):
+    return dict(res=aligned(rec), cost=0.6, freezes=[], team_row='top')
+
+
+def fake_analyze_with_opp(video_id, rec, opp_rec=None):
+    return dict(fake_analyze(video_id, rec), opponent=dict(res=aligned(opp_rec), cost=2.4) if opp_rec else None)
+
+
+class OpponentReport(unittest.TestCase):
+    def test_record_from_task_opponent(self):
+        task = dict(TASK, record=dict(TASK['record'], opponent=OPP_RECORD))
+        rec = record_from_task(task, 'opponent')
+        self.assertEqual([r['pa_no'] for r in rec], [1, 2])
+        self.assertEqual(rec[0]['player_id'], OPP_RECORD['plate_appearances'][0]['player_id'])
+
+    def test_no_opponent_in_old_server_task(self):
+        self.assertEqual(record_from_task(TASK, 'opponent'), [])
+
+    def test_opponent_batter_not_in_order_is_skipped(self):          # Review Focus 2
+        bad = dict(OPP_RECORD, batters=[])
+        with quiet():
+            r = wp.analyze_task(dict(TASK, record=dict(TASK['record'], opponent=bad)), analyze_video=fake_analyze, channel_of=ok_channel)
+        self.assertNotIn('opponent', r)
+
+    def test_marks_from_pas_shape(self):
+        marks = marks_from_pas(OPP_REC, aligned(OPP_REC), freezes=[])
+        self.assertEqual(set(marks[0]), {'pa_no', 'player_id', 'inning', 'inning_seq', 'start_s', 'end_s', 'video_issue'})
+
+    def test_report_carries_opponent_of_best_video(self):
+        with quiet() as out: r = wp.analyze_task(TASK_WITH_OPP, analyze_video=fake_analyze_with_opp, channel_of=ok_channel)
+        self.assertIn('[작업] AssocVid001 상대 비용/타석 1.20', out.getvalue())
+        self.assertEqual(r['opponent']['align_cost_total'], 2.4)
+        self.assertEqual(len(r['opponent']['marks']), 2)
+
+    def test_opponent_failure_does_not_stop_report(self):
+        # align_opponent가 RuntimeError를 던져도 analyze_video는 opponent=None으로 돌려주고 report에는 clips가 그대로 있다
+        import tempfile
+        from unittest import mock
+        def boom(rows, opp_rec, team_row): raise RuntimeError('x')
+        rec = record_from_task(TASK)
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, 'signals.json'), 'w') as f: json.dump({'rows': []}, f)
+            with mock.patch.object(wp, 'video_dir', lambda vid: d), mock.patch.object(wp, 'known_sides', lambda: {}), \
+                 mock.patch.object(wp, 'run_alignment', lambda rows, rec, known: ({'freezes': []}, (aligned(rec), 0.6, 'top'))), \
+                 mock.patch.object(wp, 'align_opponent', boom), quiet() as out:
+                self.assertIsNone(wp.analyze_video('AssocVid001', rec, OPP_REC)['opponent'])
+                r = wp.analyze_task(TASK_WITH_OPP, channel_of=ok_channel)
+        self.assertIn('[작업] 상대 타석 건너뜀: RuntimeError', out.getvalue())
+        self.assertNotIn('opponent', r)
+        self.assertEqual(r['clips'], report_from_pas('job-1', 'AssocVid001', rec, aligned(rec), 0.6, [], 'top')['clips'])
+
+    def test_opponent_order_mismatch_is_dropped(self):
+        # marks_from_pas가 ValueError(순서 다름)면 report에 opponent가 없다
+        def swapped(video_id, rec, opp_rec=None):
+            res = aligned(opp_rec); res[0], res[1] = res[1], res[0]
+            return dict(fake_analyze(video_id, rec), opponent=dict(res=res, cost=2.4))
+        with self.assertRaises(ValueError):
+            marks_from_pas(OPP_REC, swapped('v', [], OPP_REC)['opponent']['res'], freezes=[])
+        with quiet(): r = wp.analyze_task(TASK_WITH_OPP, analyze_video=swapped, channel_of=ok_channel)
+        self.assertNotIn('opponent', r)
+        self.assertEqual(len(r['clips']), 3)
 
 
 class FakeServer(http.server.BaseHTTPRequestHandler):

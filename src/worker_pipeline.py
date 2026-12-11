@@ -20,7 +20,7 @@ import progress  # noqa: E402
 import reqlog  # noqa: E402
 import resilience as rz  # noqa: E402
 from record_from_task import record_from_task  # noqa: E402
-from report_from_pas import report_from_pas  # noqa: E402
+from report_from_pas import marks_from_pas, report_from_pas  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORKER_VERSION = '0.1.0'
@@ -197,11 +197,13 @@ def sweep_media(days=SWEEP_DAYS, now=time.time):
     return _remove(paths)
 
 
-def analyze_video(video_id, rec):
-    """영상 하나를 받아 분석한다. 신호는 out_<id>/signals.json에 캐시하고, 캐시가 있으면 영상을 받지 않는다"""
+def analyze_video(video_id, rec, opp_rec=None):
+    """영상 하나를 받아 분석한다. 신호는 out_<id>/signals.json에 캐시하고, 캐시가 있으면 영상을 받지 않는다.
+    상대 기록(opp_rec)이 있으면 같은 신호로 상대 타석도 맞춘다. 상대 쪽이 실패해도 우리 쪽 결과는 그대로 돌려준다"""
     out = video_dir(video_id)
     cache = os.path.join(out, 'signals.json')
-    if os.path.exists(cache): sig = json.load(open(cache))
+    if os.path.exists(cache):
+        with open(cache) as f: sig = json.load(f)
     else:
         progress.step(GETTING, folder=os.path.basename(out))
         ana, _ = _yt(lambda: m.download(f'https://www.youtube.com/watch?v={video_id}', out, need_src=False), what=RECEIVING)
@@ -210,7 +212,14 @@ def analyze_video(video_id, rec):
     hl, best = run_alignment(sig['rows'], rec, known_sides())
     if best is None: raise WorkerStop('우리 팀 타석을 찾지 못함')
     res, cost, tr = best
-    return dict(res=res, cost=cost, freezes=hl['freezes'], team_row=tr)
+    opponent = None
+    if opp_rec:
+        try:
+            o = align_opponent(sig['rows'], opp_rec, tr)
+            if o is not None: opponent = dict(res=o[0], cost=o[1])
+        except Exception as e:  # 이름이 들어갈 수 있어 종류만 남긴다
+            print(f'[작업] 상대 타석 건너뜀: {type(e).__name__}', flush=True)
+    return dict(res=res, cost=cost, freezes=hl['freezes'], team_row=tr, opponent=opponent)
 
 
 def cut_clip(task, item, channel_of=channel_of):
@@ -232,16 +241,28 @@ def cut_clip(task, item, channel_of=channel_of):
 
 def analyze_task(task, analyze_video=analyze_video, channel_of=channel_of):
     rec = record_from_task(task)
+    try: opp_rec = record_from_task(task, 'opponent')
+    except Exception as e:   # 타순에 없는 선수(ValueError) 등. 상대 쪽은 우리 report를 막지 않는다
+        print(f'[작업] 상대 타석 건너뜀: {type(e).__name__}', flush=True); opp_rec = []
     videos = [v['youtube_video_id'] for v in task['videos'] if v['channel'] == 'association']
     if not videos: raise NoAssociationVideo()
     best = None
     for vid in videos:
         if channel_of(vid) != ASSOCIATION_CHANNEL_ID: raise ChannelNotAllowed(vid)
-        r = analyze_video(vid, rec)
+        r = analyze_video(vid, rec, opp_rec)
         print(f'[작업] {vid} 비용/타석 {r["cost"] / max(len(rec), 1):.2f}', flush=True)
+        if r.get('opponent'):
+            try: print(f'[작업] {vid} 상대 비용/타석 {r["opponent"]["cost"] / max(len(opp_rec), 1):.2f}', flush=True)
+            except Exception: r['opponent'] = None   # 상대 결과 모양이 틀리면 상대 쪽만 버린다
         if best is None or r['cost'] < best[1]['cost']: best = (vid, r)
     vid, r = best
-    return report_from_pas(task['job_id'], vid, rec, r['res'], r['cost'], r['freezes'], r['team_row'])
+    report = report_from_pas(task['job_id'], vid, rec, r['res'], r['cost'], r['freezes'], r['team_row'])
+    if r.get('opponent'):
+        try: report['opponent'] = dict(align_cost_total=round(float(r['opponent']['cost']), 3),
+                                       marks=marks_from_pas(opp_rec, r['opponent']['res'], r['freezes']))
+        except Exception as e:   # 순서 다름(ValueError) 등이면 상대 쪽만 빼고 보낸다
+            print(f'[작업] 상대 타석 건너뜀: {type(e).__name__}', flush=True)
+    return report
 
 
 def tick(client, analyze=analyze_task, youtube=None, check=rz.online, sleep=time.sleep):
