@@ -105,5 +105,13 @@ class WorkerClient:
         """그날 이후 끝났는데 클립도 작업도 없는 우리 조 리그 경기 (사이트 ADR-0057)"""
         return self._call('pending', since=since)
 
+    def marks(self):
+        """북마크가 덜 찬 끝난 작업 하나 {'task': {...} | None}. 옛 사이트는 400(WorkerError)"""
+        return self._call('marks')
+
+    def marked(self, job_id, source_video_id, opponent):
+        """marks 작업의 상대 타석 북마크 {align_cost_total, marks}를 보낸다"""
+        return self._call('marked', job_id=job_id, source_video_id=source_video_id, opponent=opponent)
+
     def fail(self, job_id, stage, message):
         return self._call('fail', job_id=job_id, stage=stage, message=message[:500])

@@ -15,7 +15,7 @@ import contextlib, glob, io, json, os, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import metros_clipper as m  # noqa: E402
-from clip_worker_client import ConflictError, RejectedError, WorkerError  # noqa: E402
+from clip_worker_client import AuthError, ConflictError, ContractError, RejectedError, WorkerError  # noqa: E402
 import progress  # noqa: E402
 import reqlog  # noqa: E402
 import resilience as rz  # noqa: E402
@@ -354,6 +354,62 @@ def run_all(client, analyze=analyze_task, max_tasks=MAX_TASKS_PER_RUN, youtube=N
         if r.startswith(('skip:', 'stop:')): break
         if pause and r.startswith(('report:', 'fail', 'rejected')): pause()
     return results
+
+
+# 이미 올린 경기 채우기 ---------------------------------------------------------------------------
+MAX_MARK_TASKS = 30
+
+
+def fill_marks(client, analyze_video=analyze_video, channel_of=channel_of, max_tasks=MAX_MARK_TASKS, pause=None,
+               check=rz.online, sleep=time.sleep):
+    """북마크가 덜 찬 끝난 작업을 받아 상대 타석만 맞춰 보낸다. 결과 목록: marks:ok · marks:rejected · marks:none · stop:<이유>
+    멈추는 조건은 분석과 같다(막힘·덮개·끊김·배터리). 작업을 실패로 바꾸지 않는다: 서버가 내준 횟수로 끝낸다.
+    pause가 있으면 영상을 새로 받은 작업 뒤에 쉰다(영상 받기 간격)"""
+    results = []
+    while len(results) < max_tasks and can_analyze():
+        try: task = rz.retrying(client.marks, check=check, sleep=sleep)['task']
+        except rz.Transient: results.append('stop:site' if check() else 'stop:offline'); break
+        except rz.LidClosed: results.append('stop:lid'); break
+        except (AuthError, ContractError): raise
+        except WorkerError as e:   # 옛 사이트(400)는 이 일을 모른다. 할 일이 없는 것으로 본다
+            print(f'[작업] 북마크 채우기 건너뜀: {e}', flush=True); break
+        if task is None: break
+        r, fresh = _fill_one(client, task, analyze_video, channel_of, check, sleep)
+        results.append(r)
+        if r.startswith('stop:'): break
+        if pause and fresh: pause()
+    return results
+
+
+def _fill_one(client, task, analyze_video, channel_of, check, sleep):
+    """marks 작업 하나 → (결과, 영상을 새로 받았나)"""
+    vid, fresh = task['source_video_id'], False
+    try:
+        try:
+            if channel_of(vid) != ASSOCIATION_CHANNEL_ID: return 'marks:none', False
+            rec, opp = record_from_task(task), record_from_task(task, 'opponent')
+            if not opp: return 'marks:none', False
+            fresh = not os.path.exists(os.path.join(video_dir(vid), 'signals.json'))
+            r = rz.retrying(lambda: analyze_video(vid, rec, opp), check=check, sleep=sleep)
+        finally: progress.step(None)
+        if not r.get('opponent'): return 'marks:none', fresh
+        opponent = dict(align_cost_total=round(float(r['opponent']['cost']), 3),
+                        marks=marks_from_pas(opp, r['opponent']['res'], r['freezes']))
+    except rz.Transient: return rz.stop_reason(check), fresh
+    except rz.LidClosed: return 'stop:lid', fresh
+    except rz.BotBlocked as e: _note_block(e); return 'stop:bot', fresh
+    except Exception as e:   # WorkerStop·ValueError 등. 이름이 들어갈 수 있어 종류만 남긴다
+        print(f'[작업] {vid} 북마크 건너뜀: {type(e).__name__}', flush=True); return 'marks:none', fresh
+    try: done = rz.retrying(lambda: client.marked(task['job_id'], vid, opponent), check=check, sleep=sleep)
+    except rz.Transient: return 'stop:offline', fresh
+    except rz.LidClosed: return 'stop:lid', fresh
+    except RejectedError as e:
+        print(f'[작업] {vid} 북마크 서버 검사에 걸림: {e.reasons}', flush=True); return 'marks:rejected', fresh
+    except (AuthError, ContractError): raise
+    except WorkerError: return 'marks:none', fresh   # 409: 그 사이 작업이 바뀌었다
+    n = done.get('marks'); n = len(n) if isinstance(n, list) else n   # 목록이면 개수만(선수 ID를 로그에 남기지 않는다)
+    print(f"[작업] {vid} 상대 북마크 {n}개 · 비용/타석 {done.get('align_cost_per_pa')}", flush=True)
+    return 'marks:ok', fresh
 
 
 # 한 명령으로 작업 만들기 (사이트 ADR-0055) -----------------------------------------------------
