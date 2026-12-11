@@ -187,7 +187,7 @@ class WorkerEnds(unittest.TestCase):
         progress.configure(None); progress._listeners.clear(); self.dir.cleanup()
 
     def run_main(self, hello=None, battery_low=False, online=True, on_start=None, run_all=None, cuts=0, runner_cuts=0, argv=None,
-                 lid_closed=False, runner=None, on_battery=False):
+                 lid_closed=False, runner=None, on_battery=False, fill_marks=None):
         """cuts·runner_cuts: 사이트 인사·유튜브 로그인 확인이 처음 몇 번 끊기는지. online은 값 하나나 차례로 돌려줄 목록"""
         from unittest import mock
         from clip_worker_client import ServerError
@@ -220,6 +220,7 @@ class WorkerEnds(unittest.TestCase):
              mock.patch.object(w.watch, 'keep_awake', lambda: None), mock.patch.object(w, 'notify', lambda *a: None), \
              mock.patch.object(w, 'WorkerClient', Client), mock.patch.object(w, 'youtube_runner', fake_runner), \
              mock.patch.object(w.wp, 'run_all', run_all or (lambda *a, **k: [])), mock.patch.object(w.wp, 'sweep_media', lambda: 0), \
+             mock.patch.object(w.wp, 'fill_marks', fill_marks or (lambda *a, **k: [])), \
              mock.patch('builtins.print', lambda *a, **k: seen['printed'].append(' '.join(map(str, a)))):
             try: w.main()
             except (SystemExit, KeyError): pass
@@ -246,6 +247,54 @@ class WorkerEnds(unittest.TestCase):
         self.run_main(on_battery=False, run_all=run_all)
         self.run_main(on_battery=True, run_all=run_all, argv=[x for x in self.argv if x != '--watch'])
         self.assertEqual(seen, [False, True, True])
+
+    def test_fills_marks_only_after_a_clean_run_on_power(self):
+        """이미 올린 경기 채우기는 분석과 같은 조건에서만: 앞 작업이 멈추지 않았고 전원이 연결됐을 때"""
+        calls = []
+        def fill(*a, **k): calls.append(k.get('pause') is not None); return ['marks:ok']
+        s = self.run_main(run_all=lambda *a, **k: ['report:uploading'], fill_marks=fill)
+        self.assertEqual(calls, [True])                                    # 영상 받기 간격으로 쉰다
+        self.assertEqual(s['stop'], {'code': 'done'})                      # marks:* 결과는 끝난 까닭을 바꾸지 않는다
+        self.run_main(run_all=lambda *a, **k: ['skip:upload'], fill_marks=fill)
+        self.run_main(on_battery=True, fill_marks=fill)
+        self.run_main(run_all=lambda *a, **k: ['report:uploading', 'stop:bot'], fill_marks=fill)   # 마지막: 24시간 쉬기가 남는다
+        self.assertEqual(calls, [True])
+
+    def test_no_fill_marks_while_own_work_is_left(self):
+        """한 번에 처리하는 작업 수를 채웠으면(우리 클립 작업이 남음) 채우지 않는다. 손으로 돌릴 때(--game 포함)도 채우지 않는다"""
+        calls = []
+        def fill(*a, **k): calls.append(1); return []
+        full = ['report:uploading'] * self.w.wp.MAX_TASKS_PER_RUN
+        self.assertEqual(self.run_main(run_all=lambda *a, **k: list(full), fill_marks=fill)['stop'], {'code': 'more'})
+        self.run_main(run_all=lambda *a, **k: ['report:uploading'], fill_marks=fill, argv=[x for x in self.argv if x != '--watch'])
+        self.assertEqual(calls, [])
+
+    def test_fill_marks_error_does_not_end_the_run(self):
+        """채우기에서 예상 못 한 오류가 나도 재생목록 맞추기·알림·정리는 그대로 한다"""
+        synced = []
+        class Runner:
+            def settle_all(self): pass
+            def sync(self, force=False): synced.append(force); return 'sync:ok'
+        def boom(*a, **k): raise KeyError('x')
+        s = self.run_main(run_all=lambda *a, **k: ['upload:3/3'], runner=Runner(), fill_marks=boom)
+        self.assertEqual(synced, [True])
+        self.assertEqual(s['stop'], {'code': 'done'})
+        self.assertIn('[작업] 북마크 채우기 건너뜀: KeyError', self.seen['printed'])
+
+    def test_lid_closing_in_fill_marks_ends_the_run(self):
+        def lid(*a, **k): raise self.w.rz.LidClosed()
+        self.assertEqual(self.run_main(fill_marks=lid)['stop'], {'code': 'lid'})
+
+    def test_marks_bot_block_rests_like_analysis(self):
+        def blocked(*a, **k):
+            progress.update(stop_note='영상 받기'); return ['stop:bot']
+        s = self.run_main(fill_marks=blocked)
+        self.assertEqual(s['stop']['code'], 'bot')
+        self.assertTrue(os.path.exists(os.path.join(self.dir.name, 'state', 'cooldown.json')))
+
+    def test_summary_ignores_marks_results(self):
+        self.assertIsNone(self.w.watch_summary(['marks:ok', 'marks:none', 'marks:rejected']))
+        self.assertEqual(self.w.watch_summary(['upload:3/3', 'marks:ok']), '클립을 올렸어요 3/3')
 
     def test_waiting_for_power_leaves_a_reason(self):
         def run_all(*a, **k):

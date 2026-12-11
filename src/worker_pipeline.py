@@ -15,12 +15,12 @@ import contextlib, glob, io, json, os, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import metros_clipper as m  # noqa: E402
-from clip_worker_client import ConflictError, RejectedError, WorkerError  # noqa: E402
+from clip_worker_client import AuthError, ConflictError, ContractError, RejectedError, WorkerError  # noqa: E402
 import progress  # noqa: E402
 import reqlog  # noqa: E402
 import resilience as rz  # noqa: E402
 from record_from_task import record_from_task  # noqa: E402
-from report_from_pas import report_from_pas  # noqa: E402
+from report_from_pas import marks_from_pas, report_from_pas  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORKER_VERSION = '0.1.0'
@@ -119,6 +119,20 @@ def run_alignment(rows, rec, known=None):
     return hl, best
 
 
+def align_opponent(rows, opp_rec, team_row):
+    """우리 줄(team_row)의 반대 줄로 상대 타석을 맞춘다. (정렬 결과, 비용) 또는 타석을 못 찾으면 None.
+    상대 유니폼 제외 규칙을 쓰지 않고(drop_foreign=False) 좌우타 DB도 쓰지 않는다(known_sides=None)"""
+    if not opp_rec: return None
+    tr = 'bot' if team_row == 'top' else 'top'
+    hl = m.health(rows); cuts = [c['t'] for c in hl['cuts']]
+    rows, extra = m.mask_long_freezes(rows, hl); cuts = sorted(cuts + extra)
+    with contextlib.redirect_stdout(io.StringIO()):
+        pas = m.segment(rows, tr, cuts, hl['starts_mid'], hl['ends_mid'], drop_foreign=False)
+        if not pas: return None
+        res, cost, _ = m.align(pas, opp_rec, rows, known_sides=None)
+    return res, cost
+
+
 def known_sides():
     """좌/우타 DB(로컬 전용 data/sides_db.json)를 읽기만 한다. 미검증 결과로 DB를 고치지 않는다"""
     db = m.load_db(os.path.join(ROOT, 'data', 'sides_db.json'))
@@ -183,11 +197,13 @@ def sweep_media(days=SWEEP_DAYS, now=time.time):
     return _remove(paths)
 
 
-def analyze_video(video_id, rec):
-    """영상 하나를 받아 분석한다. 신호는 out_<id>/signals.json에 캐시하고, 캐시가 있으면 영상을 받지 않는다"""
+def analyze_video(video_id, rec, opp_rec=None):
+    """영상 하나를 받아 분석한다. 신호는 out_<id>/signals.json에 캐시하고, 캐시가 있으면 영상을 받지 않는다.
+    상대 기록(opp_rec)이 있으면 같은 신호로 상대 타석도 맞춘다. 상대 쪽이 실패해도 우리 쪽 결과는 그대로 돌려준다"""
     out = video_dir(video_id)
     cache = os.path.join(out, 'signals.json')
-    if os.path.exists(cache): sig = json.load(open(cache))
+    if os.path.exists(cache):
+        with open(cache) as f: sig = json.load(f)
     else:
         progress.step(GETTING, folder=os.path.basename(out))
         ana, _ = _yt(lambda: m.download(f'https://www.youtube.com/watch?v={video_id}', out, need_src=False), what=RECEIVING)
@@ -196,7 +212,14 @@ def analyze_video(video_id, rec):
     hl, best = run_alignment(sig['rows'], rec, known_sides())
     if best is None: raise WorkerStop('우리 팀 타석을 찾지 못함')
     res, cost, tr = best
-    return dict(res=res, cost=cost, freezes=hl['freezes'], team_row=tr)
+    opponent = None
+    if opp_rec:
+        try:
+            o = align_opponent(sig['rows'], opp_rec, tr)
+            if o is not None: opponent = dict(res=o[0], cost=o[1])
+        except Exception as e:  # 이름이 들어갈 수 있어 종류만 남긴다
+            print(f'[작업] 상대 타석 건너뜀: {type(e).__name__}', flush=True)
+    return dict(res=res, cost=cost, freezes=hl['freezes'], team_row=tr, opponent=opponent)
 
 
 def cut_clip(task, item, channel_of=channel_of):
@@ -218,16 +241,29 @@ def cut_clip(task, item, channel_of=channel_of):
 
 def analyze_task(task, analyze_video=analyze_video, channel_of=channel_of):
     rec = record_from_task(task)
+    try: opp_rec = record_from_task(task, 'opponent')
+    except Exception as e:   # 타순에 없는 선수(ValueError) 등. 상대 쪽은 우리 report를 막지 않는다
+        print(f'[작업] 상대 타석 건너뜀: {type(e).__name__}', flush=True); opp_rec = []
     videos = [v['youtube_video_id'] for v in task['videos'] if v['channel'] == 'association']
     if not videos: raise NoAssociationVideo()
     best = None
     for vid in videos:
         if channel_of(vid) != ASSOCIATION_CHANNEL_ID: raise ChannelNotAllowed(vid)
-        r = analyze_video(vid, rec)
+        r = analyze_video(vid, rec, opp_rec)
         print(f'[작업] {vid} 비용/타석 {r["cost"] / max(len(rec), 1):.2f}', flush=True)
+        if r.get('opponent'):
+            try: print(f'[작업] {vid} 상대 비용/타석 {r["opponent"]["cost"] / max(len(opp_rec), 1):.2f}', flush=True)
+            except Exception as e:   # 상대 결과 모양이 틀리면 상대 쪽만 버린다
+                print(f'[작업] 상대 타석 건너뜀: {type(e).__name__}', flush=True); r['opponent'] = None
         if best is None or r['cost'] < best[1]['cost']: best = (vid, r)
     vid, r = best
-    return report_from_pas(task['job_id'], vid, rec, r['res'], r['cost'], r['freezes'], r['team_row'])
+    report = report_from_pas(task['job_id'], vid, rec, r['res'], r['cost'], r['freezes'], r['team_row'])
+    if r.get('opponent'):
+        try: report['opponent'] = dict(align_cost_total=round(float(r['opponent']['cost']), 3),
+                                       marks=marks_from_pas(opp_rec, r['opponent']['res'], r['freezes']))
+        except Exception as e:   # 순서 다름(ValueError) 등이면 상대 쪽만 빼고 보낸다
+            print(f'[작업] 상대 타석 건너뜀: {type(e).__name__}', flush=True)
+    return report
 
 
 def tick(client, analyze=analyze_task, youtube=None, check=rz.online, sleep=time.sleep):
@@ -319,6 +355,66 @@ def run_all(client, analyze=analyze_task, max_tasks=MAX_TASKS_PER_RUN, youtube=N
         if r.startswith(('skip:', 'stop:')): break
         if pause and r.startswith(('report:', 'fail', 'rejected')): pause()
     return results
+
+
+# 이미 올린 경기 채우기 ---------------------------------------------------------------------------
+MAX_MARK_TASKS = 30
+
+
+def fill_marks(client, analyze_video=analyze_video, channel_of=channel_of, max_tasks=MAX_MARK_TASKS, pause=None,
+               check=rz.online, sleep=time.sleep):
+    """북마크가 덜 찬 끝난 작업을 받아 상대 타석만 맞춰 보낸다. 결과 목록: marks:ok · marks:rejected · marks:none · stop:<이유>
+    멈추는 조건은 분석과 같다(막힘·덮개·끊김·배터리). 작업을 실패로 바꾸지 않는다: 서버가 내준 횟수로 끝낸다.
+    pause가 있으면 영상을 새로 받은 작업 뒤에 쉰다(영상 받기 간격).
+    한 실행에서 받은 job_id는 skip으로 보내 서버가 또 내주지 않게 한다(none·rejected 작업이 기회를 다 쓰지 않게).
+    옛 서버가 skip을 몰라 같은 job_id를 또 주면 멈춘다"""
+    results, seen = [], []
+    while len(results) < max_tasks and can_analyze():
+        try: task = rz.retrying(lambda: client.marks(skip=seen[-50:]) if seen else client.marks(), check=check, sleep=sleep)['task']
+        except rz.Transient: results.append('stop:site' if check() else 'stop:offline'); break
+        except rz.LidClosed: results.append('stop:lid'); break
+        except (AuthError, ContractError): raise
+        except WorkerError as e:   # 옛 사이트(400)는 이 일을 모른다. 할 일이 없는 것으로 본다
+            print(f'[작업] 북마크 채우기 건너뜀: {e}', flush=True); break
+        if task is None or task['job_id'] in seen: break
+        seen.append(task['job_id'])
+        r, fresh = _fill_one(client, task, analyze_video, channel_of, check, sleep)
+        results.append(r)
+        if r.startswith('stop:'): break
+        if pause and fresh: pause()
+    return results
+
+
+def _fill_one(client, task, analyze_video, channel_of, check, sleep):
+    """marks 작업 하나 → (결과, 영상을 새로 받았나)"""
+    vid, fresh = task['source_video_id'], False
+    try:
+        try:
+            rec, opp = record_from_task(task), record_from_task(task, 'opponent')
+            if not opp: return 'marks:none', False
+            fresh = not os.path.exists(os.path.join(ROOT, f'out_{vid}', 'signals.json'))
+            # 채널 확인은 영상 받기를 지키는 규칙이다. 캐시가 있으면 받을 것이 없어 유튜브에 묻지 않는다
+            if fresh and channel_of(vid) != ASSOCIATION_CHANNEL_ID: return 'marks:none', False
+            r = rz.retrying(lambda: analyze_video(vid, rec, opp), check=check, sleep=sleep)
+        finally: progress.step(None)
+        if not r.get('opponent'): return 'marks:none', fresh
+        opponent = dict(align_cost_total=round(float(r['opponent']['cost']), 3),
+                        marks=marks_from_pas(opp, r['opponent']['res'], r['freezes']))
+    except rz.Transient: return rz.stop_reason(check), fresh
+    except rz.LidClosed: return 'stop:lid', fresh
+    except rz.BotBlocked as e: _note_block(e); return 'stop:bot', fresh
+    except Exception as e:   # WorkerStop·ValueError 등. 이름이 들어갈 수 있어 종류만 남긴다
+        print(f'[작업] {vid} 북마크 건너뜀: {type(e).__name__}', flush=True); return 'marks:none', fresh
+    try: done = rz.retrying(lambda: client.marked(task['job_id'], vid, opponent), check=check, sleep=sleep)
+    except rz.Transient: return 'stop:offline', fresh
+    except rz.LidClosed: return 'stop:lid', fresh
+    except RejectedError as e:
+        print(f'[작업] {vid} 북마크 서버 검사에 걸림: {e.reasons}', flush=True); return 'marks:rejected', fresh
+    except (AuthError, ContractError): raise
+    except WorkerError: return 'marks:none', fresh   # 409: 그 사이 작업이 바뀌었다
+    n = done.get('marks'); n = len(n) if isinstance(n, list) else n   # 목록이면 개수만(선수 ID를 로그에 남기지 않는다)
+    print(f"[작업] {vid} 상대 북마크 {n}개 · 비용/타석 {done.get('align_cost_per_pa')}", flush=True)
+    return 'marks:ok', fresh
 
 
 # 한 명령으로 작업 만들기 (사이트 ADR-0055) -----------------------------------------------------

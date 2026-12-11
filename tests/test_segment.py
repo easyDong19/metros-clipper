@@ -2,17 +2,18 @@
 
 cd tests && python test_segment.py
 """
-import os, sys, unittest
+import contextlib, io, os, sys, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'src'))
 import metros_clipper as m  # noqa: E402
+import common  # noqa: E402
 
 DT = m.STEP_SEC
 
 
-def half_rows(t0, lit, pas=3):
-    """반 이닝: 타석마다 40초(타자 서 있음, 10초·20초에 투구, 35초에 아웃). lit은 'top'·'bot'·None(표시등 꺼짐)"""
+def half_rows(t0, lit, pas=3, col=None):
+    """반 이닝: 타석마다 40초(타자 서 있음, 10초·20초에 투구, 35초에 아웃). lit은 'top'·'bot'·None(표시등 꺼짐), col은 타자 상의 색"""
     rows, outs = [], 0
     for _ in range(pas):
         for k in range(int(40 / DT)):
@@ -20,7 +21,7 @@ def half_rows(t0, lit, pas=3):
             if s >= 35: outs_now, B, S = outs + 1, 0, 0
             else: outs_now, B, S = outs, int(s >= 10), int(s >= 20)
             rows.append(dict(t=round(t0 + len(rows) * DT, 2), top=int(lit == 'top'), bot=int(lit == 'bot'),
-                             B=B, S=S, O=min(outs_now, 2), fd=-1, td=-1, batter=1, side='R', col=None))
+                             B=B, S=S, O=min(outs_now, 2), fd=-1, td=-1, batter=1, side='R', col=col))
         outs += 1
     return rows
 
@@ -64,6 +65,47 @@ class FirstHalfUnlit(unittest.TestCase):
         led = m.segment(game('top', 'bot', lead=120), 'top')
         self.assertEqual(len(led), len(lit))
         self.assertEqual(innings(led, 'top'), [1, 1, 1])
+
+
+OURS, THEIRS = [80.0, 0.0, 0.0], [30.0, 0.0, 0.0]   # 상의 색(Lab): 우리(bot)·상대(top)
+
+
+class ForeignHalf(unittest.TestCase):
+    """bot 줄 2회가 다른 색 상의로 찍힌 경기. 1·3회와 top 줄은 한 가지 색"""
+    def rows(self):
+        rows = []
+        def add(lit, pas=3, col=None, idle=0):
+            # idle초 동안 표시등만 켜진 빈 장면(타자 없음): 짧은 반 이닝이 '공수 잘못 넘김 되돌리기'로 합쳐지지 않게 90초를 넘긴다
+            rows.extend(dict(t=round(len(rows) * DT, 2), top=int(lit == 'top'), bot=int(lit == 'bot'), B=0, S=0, O=0,
+                             fd=-1, td=-1, batter=0, side='', col=None) for _ in range(int(idle / DT)))
+            rows.extend(half_rows(len(rows) * DT, lit, pas, col))
+        add('top', col=THEIRS); add('bot', col=OURS)
+        add('top', pas=1, col=THEIRS, idle=60)          # 2회 직전 top 공격은 1아웃에서 넘긴다
+        add('bot', col=THEIRS)                           # bot 2회: 상대 색 상의
+        add('top', col=THEIRS); add('bot', col=OURS)
+        return rows
+
+    def test_default_drops_foreign_half(self):
+        with contextlib.redirect_stdout(io.StringIO()):   # 제외한 반 이닝 시각 안내는 테스트 출력에 섞지 않는다
+            pas = m.segment(self.rows(), 'bot')
+        self.assertEqual(sorted(set(innings(pas, 'bot'))), [1, 2])          # 2회가 빠져 3회가 2회로 당겨진다
+
+    def test_drop_foreign_false_keeps_half(self):
+        pas = m.segment(self.rows(), 'bot', drop_foreign=False)
+        self.assertEqual(sorted(set(innings(pas, 'bot'))), [1, 2, 3])
+        self.assertFalse(any(p.get('foreign') for p in pas))
+
+
+class ForeignHalfRealSignals(unittest.TestCase):
+    """2026-05-30 경기 신호(tests/fixtures/WlNL0UbE0k4.signals.json.gz): 규칙이 진짜 반 이닝 하나를 버렸던 경기"""
+    def test_one_row_keeps_one_more_half(self):
+        rows = common.load_rows('WlNL0UbE0k4')
+        hl = m.health(rows); cuts = [c['t'] for c in hl['cuts']]
+        rows, extra = m.mask_long_freezes(rows, hl); cuts = sorted(cuts + extra)
+        n = lambda tr, d: len({p['inning'] for p in m.segment(rows, tr, cuts, hl['starts_mid'], hl['ends_mid'], drop_foreign=d)})
+        with contextlib.redirect_stdout(io.StringIO()):
+            diff = [n(tr, False) - n(tr, True) for tr in ('top', 'bot')]
+        self.assertEqual(sorted(diff), [0, 1])
 
 
 if __name__ == '__main__':

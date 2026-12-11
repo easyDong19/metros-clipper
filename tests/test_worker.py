@@ -3,7 +3,7 @@
 cd tests && python test_worker.py
 계약: metros 저장소 docs/superpowers/plans/2026-11-30-at-bat-clips.md, ADR-0052.
 """
-import http.server, json, os, sys, threading, unittest
+import contextlib, http.server, io, json, os, sys, threading, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'src'))
@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.join(ROOT, 'src'))
 import metros_clipper as m  # noqa: E402
 from clip_worker_client import AuthError, ConflictError, ContractError, RejectedError, ServerError, WorkerClient  # noqa: E402
 from record_from_task import record_from_task  # noqa: E402
-from report_from_pas import report_from_pas, video_issue  # noqa: E402
+from report_from_pas import marks_from_pas, report_from_pas, video_issue  # noqa: E402
 import watch  # noqa: E402
 import worker_pipeline as wp  # noqa: E402
 
@@ -95,7 +95,7 @@ class Pipeline(unittest.TestCase):
         costs = {'WrongGame01': 9.0, 'AssocVid001': 0.6}
         seen = []
 
-        def fake_analyze(video_id, rec):
+        def fake_analyze(video_id, rec, opp_rec=None):
             seen.append(video_id)
             return dict(res=aligned(rec), cost=costs[video_id], freezes=[], team_row='top')
 
@@ -106,12 +106,276 @@ class Pipeline(unittest.TestCase):
 
     def test_channel_not_allowed(self):
         with self.assertRaises(wp.ChannelNotAllowed):
-            wp.analyze_task(TASK, analyze_video=lambda v, r: None, channel_of=lambda v: 'UCsomebodyelse0000000000')
+            wp.analyze_task(TASK, analyze_video=lambda v, r, o=None: None, channel_of=lambda v: 'UCsomebodyelse0000000000')
 
     def test_no_association_video(self):
         none = json.loads(json.dumps(TASK)); none['videos'] = none['videos'][1:]
         with self.assertRaises(wp.NoAssociationVideo):
-            wp.analyze_task(none, analyze_video=lambda v, r: None, channel_of=lambda v: wp.ASSOCIATION_CHANNEL_ID)
+            wp.analyze_task(none, analyze_video=lambda v, r, o=None: None, channel_of=lambda v: wp.ASSOCIATION_CHANNEL_ID)
+
+
+class AlignOpponent(unittest.TestCase):
+    def test_uses_other_row_without_drop_or_sides(self):
+        from unittest import mock
+        calls = {}
+        def seg(rows, tr, cuts, sm, em, drop_foreign=True): calls['seg'] = (tr, drop_foreign); return ['pa']
+        def align(pas, rec, rows, known_sides='unset'): calls['known'] = known_sides; return (['r'], 1.5, 'x')
+        with mock.patch.object(wp.m, 'segment', seg), mock.patch.object(wp.m, 'align', align), \
+             mock.patch.object(wp.m, 'health', lambda rows: dict(cuts=[], starts_mid=False, ends_mid=False, freezes=[])), \
+             mock.patch.object(wp.m, 'mask_long_freezes', lambda rows, hl: (rows, [])):
+            self.assertEqual(wp.align_opponent([], [{'x': 1}], 'top'), (['r'], 1.5))
+        self.assertEqual(calls, {'seg': ('bot', False), 'known': None})
+
+    def test_none_when_no_pas_or_empty_record(self):   # Review Focus 2
+        self.assertIsNone(wp.align_opponent([], [], 'top'))
+
+    def test_none_when_segment_finds_no_pas(self):
+        from unittest import mock
+        called = []
+        with mock.patch.object(wp.m, 'segment', lambda *a, **k: []), \
+             mock.patch.object(wp.m, 'align', lambda *a, **k: called.append(1)), \
+             mock.patch.object(wp.m, 'health', lambda rows: dict(cuts=[], starts_mid=False, ends_mid=False, freezes=[])), \
+             mock.patch.object(wp.m, 'mask_long_freezes', lambda rows, hl: (rows, [])):
+            self.assertIsNone(wp.align_opponent([], [{'x': 1}], 'top'))
+        self.assertEqual(called, [])
+
+
+Q1, Q2 = ('00000000-0000-0000-0000-0000000000a%d' % i for i in (1, 2))
+OPP_RECORD = {
+    'batters': [{'player_id': Q1, 'name': '상대하나', 'number': '10', 'batting_order': 1, 'batting_seq': 0},
+                {'player_id': Q2, 'name': '상대둘', 'number': None, 'batting_order': 2, 'batting_seq': 0}],
+    'plate_appearances': [
+        {'pa_no': 1, 'player_id': Q1, 'inning': 1, 'inning_seq': 0, 'result': '4구', 'is_hit': False},
+        {'pa_no': 2, 'player_id': Q2, 'inning': 1, 'inning_seq': 0, 'result': '유플', 'is_hit': False}]}
+TASK_WITH_OPP = dict(TASK, record=dict(TASK['record'], opponent=OPP_RECORD))
+OPP_REC = record_from_task(TASK_WITH_OPP, 'opponent')
+ok_channel = lambda v: wp.ASSOCIATION_CHANNEL_ID  # noqa: E731
+
+
+def quiet():
+    """작업 로그(print)를 테스트 출력에 섞지 않는다. 받은 글은 .getvalue()로 본다"""
+    return contextlib.redirect_stdout(io.StringIO())
+
+
+def fake_analyze(video_id, rec, opp_rec=None):
+    return dict(res=aligned(rec), cost=0.6, freezes=[], team_row='top')
+
+
+def fake_analyze_with_opp(video_id, rec, opp_rec=None):
+    return dict(fake_analyze(video_id, rec), opponent=dict(res=aligned(opp_rec), cost=2.4) if opp_rec else None)
+
+
+class OpponentReport(unittest.TestCase):
+    def test_record_from_task_opponent(self):
+        task = dict(TASK, record=dict(TASK['record'], opponent=OPP_RECORD))
+        rec = record_from_task(task, 'opponent')
+        self.assertEqual([r['pa_no'] for r in rec], [1, 2])
+        self.assertEqual(rec[0]['player_id'], OPP_RECORD['plate_appearances'][0]['player_id'])
+
+    def test_no_opponent_in_old_server_task(self):
+        self.assertEqual(record_from_task(TASK, 'opponent'), [])
+
+    def test_opponent_batter_not_in_order_is_skipped(self):          # Review Focus 2
+        bad = dict(OPP_RECORD, batters=[])
+        with quiet():
+            r = wp.analyze_task(dict(TASK, record=dict(TASK['record'], opponent=bad)), analyze_video=fake_analyze, channel_of=ok_channel)
+        self.assertNotIn('opponent', r)
+
+    def test_marks_from_pas_shape(self):
+        marks = marks_from_pas(OPP_REC, aligned(OPP_REC), freezes=[])
+        self.assertEqual(set(marks[0]), {'pa_no', 'player_id', 'inning', 'inning_seq', 'start_s', 'end_s', 'video_issue'})
+
+    def test_report_carries_opponent_of_best_video(self):
+        with quiet() as out: r = wp.analyze_task(TASK_WITH_OPP, analyze_video=fake_analyze_with_opp, channel_of=ok_channel)
+        self.assertIn('[작업] AssocVid001 상대 비용/타석 1.20', out.getvalue())
+        self.assertEqual(r['opponent']['align_cost_total'], 2.4)
+        self.assertEqual(len(r['opponent']['marks']), 2)
+
+    def test_opponent_failure_does_not_stop_report(self):
+        # align_opponent가 RuntimeError를 던져도 analyze_video는 opponent=None으로 돌려주고 report에는 clips가 그대로 있다
+        import tempfile
+        from unittest import mock
+        def boom(rows, opp_rec, team_row): raise RuntimeError('x')
+        rec = record_from_task(TASK)
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, 'signals.json'), 'w') as f: json.dump({'rows': []}, f)
+            with mock.patch.object(wp, 'video_dir', lambda vid: d), mock.patch.object(wp, 'known_sides', lambda: {}), \
+                 mock.patch.object(wp, 'run_alignment', lambda rows, rec, known: ({'freezes': []}, (aligned(rec), 0.6, 'top'))), \
+                 mock.patch.object(wp, 'align_opponent', boom), quiet() as out:
+                self.assertIsNone(wp.analyze_video('AssocVid001', rec, OPP_REC)['opponent'])
+                r = wp.analyze_task(TASK_WITH_OPP, channel_of=ok_channel)
+        self.assertIn('[작업] 상대 타석 건너뜀: RuntimeError', out.getvalue())
+        self.assertNotIn('opponent', r)
+        self.assertEqual(r['clips'], report_from_pas('job-1', 'AssocVid001', rec, aligned(rec), 0.6, [], 'top')['clips'])
+
+    def test_opponent_bad_shape_is_logged(self):
+        def bad(video_id, rec, opp_rec=None): return dict(fake_analyze(video_id, rec), opponent=dict(res=[], cost='x'))
+        with quiet() as out: r = wp.analyze_task(TASK_WITH_OPP, analyze_video=bad, channel_of=ok_channel)
+        self.assertIn('[작업] 상대 타석 건너뜀: TypeError', out.getvalue())
+        self.assertNotIn('opponent', r)
+
+    def test_opponent_order_mismatch_is_dropped(self):
+        # marks_from_pas가 ValueError(순서 다름)면 report에 opponent가 없다
+        def swapped(video_id, rec, opp_rec=None):
+            res = aligned(opp_rec); res[0], res[1] = res[1], res[0]
+            return dict(fake_analyze(video_id, rec), opponent=dict(res=res, cost=2.4))
+        with self.assertRaises(ValueError):
+            marks_from_pas(OPP_REC, swapped('v', [], OPP_REC)['opponent']['res'], freezes=[])
+        with quiet(): r = wp.analyze_task(TASK_WITH_OPP, analyze_video=swapped, channel_of=ok_channel)
+        self.assertNotIn('opponent', r)
+        self.assertEqual(len(r['clips']), 3)
+
+
+MARK_TASK = {'job_id': 'job-9', 'game_id': 'g9', 'source_video_id': 'AssocVid001',
+             'video_url': 'https://www.youtube.com/watch?v=AssocVid001', 'record': dict(TASK['record'], opponent=OPP_RECORD)}
+
+
+class FakeMarkSite:
+    """marks가 tasks를 차례로 주고 다 주면 None. marked는 answers를 차례로 돌려주거나 던진다(없으면 성공)"""
+    def __init__(self, tasks, answers=(), distinct=True):
+        self.tasks, self.answers, self.sent, self.skips = list(tasks), list(answers), [], []
+        if distinct:   # 서버는 skip을 지키니 같은 작업을 두 번 주지 않는다. 같은 모양을 되풀이한 테스트 작업에 번호를 붙인다
+            seen = {}
+            for i, t in enumerate(self.tasks):
+                n = seen[t['job_id']] = seen.get(t['job_id'], 0) + 1
+                if n > 1: self.tasks[i] = dict(t, job_id=f"{t['job_id']}-{n}")
+
+    def marks(self, skip=None):
+        self.skips.append(skip)
+        return {'task': self.tasks.pop(0) if self.tasks else None}
+
+    def marked(self, job_id, source_video_id, opponent):
+        self.sent.append(('marked', job_id, source_video_id, opponent))
+        a = self.answers.pop(0) if self.answers else {'align_cost_per_pa': 1.2, 'marks': len(opponent['marks'])}
+        if isinstance(a, BaseException): raise a
+        return a
+
+
+def av_none(video_id, rec, opp_rec=None):
+    return dict(fake_analyze(video_id, rec), opponent=None)
+
+
+class FillMarks(unittest.TestCase):
+    """이미 올린 경기 채우기: 북마크가 덜 찬 끝난 작업을 받아 상대 타석만 맞춰 보낸다"""
+
+    def setUp(self):
+        import tempfile
+        self.dir = tempfile.TemporaryDirectory()
+        self.old_root, wp.ROOT = wp.ROOT, self.dir.name   # 신호 캐시 확인이 저장소에 out_ 폴더를 만들지 않게
+
+    def tearDown(self):
+        wp.ROOT = self.old_root; self.dir.cleanup()
+
+    def test_reports_opponent_until_empty(self):
+        fake, av = FakeMarkSite([MARK_TASK, MARK_TASK]), fake_analyze_with_opp
+        with quiet() as out:
+            self.assertEqual(wp.fill_marks(fake, analyze_video=av, channel_of=ok_channel), ['marks:ok', 'marks:ok'])
+        self.assertEqual([c[0] for c in fake.sent], ['marked', 'marked'])
+        self.assertEqual(fake.sent[0][1:3], (MARK_TASK['job_id'], MARK_TASK['source_video_id']))
+        self.assertEqual(fake.sent[0][3]['align_cost_total'], 2.4)
+        self.assertEqual(fake.sent[0][3]['marks'], marks_from_pas(OPP_REC, aligned(OPP_REC), freezes=[]))
+        self.assertNotIn('상대하나', out.getvalue())                         # 로그에 선수 이름을 남기지 않는다
+
+    def test_stops_at_max_tasks(self):                 # 서버가 같은 작업을 계속 줘도 한 실행에서 max_tasks까지만
+        fake = FakeMarkSite([MARK_TASK] * 5)
+        with quiet(): self.assertEqual(wp.fill_marks(fake, analyze_video=fake_analyze_with_opp, channel_of=ok_channel, max_tasks=3),
+                                       ['marks:ok'] * 3)
+
+    def test_none_when_opponent_not_aligned(self):     # analyze_video가 opponent=None → marked를 부르지 않는다
+        fake = FakeMarkSite([MARK_TASK])
+        with quiet(): self.assertEqual(wp.fill_marks(fake, analyze_video=av_none, channel_of=ok_channel), ['marks:none'])
+        self.assertEqual(fake.sent, [])
+
+    def test_none_when_marks_out_of_order(self):       # marks_from_pas가 ValueError(순서 다름) → 보내지 않는다
+        def swapped(video_id, rec, opp_rec=None):
+            res = aligned(opp_rec); res[0], res[1] = res[1], res[0]
+            return dict(fake_analyze(video_id, rec), opponent=dict(res=res, cost=2.4))
+        fake = FakeMarkSite([MARK_TASK])
+        with quiet(): self.assertEqual(wp.fill_marks(fake, analyze_video=swapped, channel_of=ok_channel), ['marks:none'])
+        self.assertEqual(fake.sent, [])
+
+    def test_rejected_and_conflict_continue(self):     # RejectedError → 'marks:rejected', ConflictError → 'marks:none'
+        fake = FakeMarkSite([MARK_TASK, MARK_TASK], answers=[RejectedError('x', ['bad_marks']), ConflictError('x')])
+        with quiet(): self.assertEqual(wp.fill_marks(fake, analyze_video=fake_analyze_with_opp, channel_of=ok_channel),
+                                       ['marks:rejected', 'marks:none'])
+        self.assertEqual(len(fake.sent), 2)
+
+    def test_skip_sends_seen_job_ids(self):            # 이번 실행에 받은 job_id를 skip으로 보낸다
+        fake = FakeMarkSite([MARK_TASK, MARK_TASK, MARK_TASK])
+        with quiet(): wp.fill_marks(fake, analyze_video=av_none, channel_of=ok_channel)
+        self.assertEqual(fake.skips, [None, ['job-9'], ['job-9', 'job-9-2'], ['job-9', 'job-9-2', 'job-9-3']])
+
+    def test_repeated_job_id_stops_loop(self):         # 옛 서버가 skip을 몰라 같은 작업을 또 주면 멈춘다
+        fake = FakeMarkSite([MARK_TASK, MARK_TASK, MARK_TASK], distinct=False)
+        with quiet(): self.assertEqual(wp.fill_marks(fake, analyze_video=fake_analyze_with_opp, channel_of=ok_channel), ['marks:ok'])
+        self.assertEqual(len(fake.sent), 1)
+
+    def test_analysis_error_moves_on(self):            # 작업을 실패로 바꾸지 않는다(서버가 횟수로 끝낸다)
+        def boom(video_id, rec, opp_rec=None): raise wp.WorkerStop('x')
+        fake = FakeMarkSite([MARK_TASK, MARK_TASK])
+        with quiet(): self.assertEqual(wp.fill_marks(fake, analyze_video=boom, channel_of=ok_channel), ['marks:none', 'marks:none'])
+        self.assertFalse(hasattr(fake, 'fail'))
+
+    def test_old_server_is_ignored(self):              # Review Focus 3: client.marks()가 WorkerError(400) → []
+        from clip_worker_client import WorkerError
+        class OldServer:
+            def marks(self): raise WorkerError('clip-worker marks HTTP 400 unknown op')
+        old_server = OldServer()
+        with quiet() as out: self.assertEqual(wp.fill_marks(old_server), [])
+        self.assertLessEqual(len(out.getvalue().splitlines()), 1)
+
+    def test_stops_on_bot_block_and_lid(self):         # rz.BotBlocked → ['stop:bot'](_note_block 호출), rz.LidClosed → ['stop:lid']
+        from unittest import mock
+        noted = []
+        def blocked(video_id, rec, opp_rec=None): raise wp.rz.BotBlocked('영상 받기')
+        def lid(video_id, rec, opp_rec=None): raise wp.rz.LidClosed()
+        fake = FakeMarkSite([MARK_TASK, MARK_TASK])
+        with mock.patch.object(wp, '_note_block', noted.append):
+            self.assertEqual(wp.fill_marks(fake, analyze_video=blocked, channel_of=ok_channel), ['stop:bot'])
+        self.assertEqual(len(noted), 1); self.assertEqual(len(fake.tasks), 1)     # 다음 작업을 받지 않는다
+        self.assertEqual(wp.fill_marks(FakeMarkSite([MARK_TASK, MARK_TASK]), analyze_video=lid, channel_of=ok_channel), ['stop:lid'])
+        def channel_blocked(v): raise wp.rz.BotBlocked('영상 정보 읽기')            # 채널 확인에서 막혀도 같다
+        with mock.patch.object(wp, '_note_block', noted.append):
+            self.assertEqual(wp.fill_marks(FakeMarkSite([MARK_TASK]), analyze_video=fake_analyze_with_opp, channel_of=channel_blocked),
+                             ['stop:bot'])
+
+    def test_stops_when_offline(self):                 # 끊김은 연결을 기다렸다가 안 되면 멈춘다(작업 실패 아님)
+        def cut(video_id, rec, opp_rec=None): raise wp.rz.Transient()
+        with quiet(): r = wp.fill_marks(FakeMarkSite([MARK_TASK, MARK_TASK]), analyze_video=cut, channel_of=ok_channel,
+                                        check=lambda: False, sleep=lambda s: None)
+        self.assertEqual(r, ['stop:offline'])
+
+    def test_stops_on_battery(self):                   # 배터리로 돌면 분석과 같이 받지 않는다(사이트 ADR-0061)
+        from unittest import mock
+        fake = FakeMarkSite([MARK_TASK])
+        with mock.patch.object(wp, 'can_analyze', lambda: False):
+            self.assertEqual(wp.fill_marks(fake, analyze_video=fake_analyze_with_opp, channel_of=ok_channel), [])
+        self.assertEqual(len(fake.tasks), 1)
+
+    def test_channel_must_be_association(self):        # channel_of가 다른 채널 → 'marks:none', analyze_video를 부르지 않는다
+        called = []
+        def av(video_id, rec, opp_rec=None): called.append(video_id)
+        fake = FakeMarkSite([MARK_TASK])
+        with quiet(): self.assertEqual(wp.fill_marks(fake, analyze_video=av, channel_of=lambda v: 'UCsomebodyelse0000000000'), ['marks:none'])
+        self.assertEqual((called, fake.sent), ([], []))
+        self.assertFalse(os.path.exists(os.path.join(wp.ROOT, 'out_AssocVid001')))   # 받지 않을 영상의 폴더를 만들지 않는다
+
+    def test_cached_video_skips_channel_request(self):  # 신호 캐시가 있으면 받을 것이 없어 채널을 묻지 않는다(유튜브 요청 0)
+        cached = os.path.join(wp.ROOT, 'out_AssocVid001'); os.makedirs(cached)
+        open(os.path.join(cached, 'signals.json'), 'w').close()
+        def no_channel(v): self.fail('캐시가 있는 영상은 채널을 묻지 않는다')
+        fake = FakeMarkSite([MARK_TASK])
+        with quiet(): self.assertEqual(wp.fill_marks(fake, analyze_video=fake_analyze_with_opp, channel_of=no_channel), ['marks:ok'])
+        self.assertEqual(len(fake.sent), 1)
+
+    def test_pause_only_after_download(self):          # signals.json 캐시가 있으면 pause를 부르지 않는다
+        log = []
+        cached = os.path.join(wp.ROOT, 'out_CachedVid01'); os.makedirs(cached)
+        open(os.path.join(cached, 'signals.json'), 'w').close()
+        tasks = [dict(MARK_TASK, source_video_id='FreshVid001'), dict(MARK_TASK, source_video_id='CachedVid01')]
+        def av(video_id, rec, opp_rec=None): log.append(video_id); return fake_analyze_with_opp(video_id, rec, opp_rec)
+        with quiet(): wp.fill_marks(FakeMarkSite(tasks), analyze_video=av, channel_of=ok_channel, pause=lambda: log.append('pause'))
+        self.assertEqual(log, ['FreshVid001', 'pause', 'CachedVid01'])
 
 
 class FakeServer(http.server.BaseHTTPRequestHandler):
@@ -148,6 +412,16 @@ class Client(unittest.TestCase):
         self.assertEqual(body, {'contract': 1, 'op': 'claim', 'youtube_ready': False, 'analyze': True})
         self.client.claim(youtube_ready=True, analyze=False)              # 배터리로 돌 때(사이트 ADR-0061)
         self.assertEqual(FakeServer.seen[1][1], {'contract': 1, 'op': 'claim', 'youtube_ready': True, 'analyze': False})
+
+    def test_marks_and_marked_bodies(self):
+        self.answer(200, {'task': None})
+        self.assertIsNone(self.client.marks()['task'])
+        self.assertEqual(FakeServer.seen[0][1], {'contract': 1, 'op': 'marks'})
+        self.answer(200, {'align_cost_per_pa': 1.2, 'marks': 1})
+        opp = {'align_cost_total': 2.4, 'marks': [{'pa_no': 1}]}
+        self.assertEqual(self.client.marked('job-9', 'AssocVid001', opp)['marks'], 1)
+        self.assertEqual(FakeServer.seen[0][1], {'contract': 1, 'op': 'marked', 'job_id': 'job-9',
+                                                 'source_video_id': 'AssocVid001', 'opponent': opp})
 
     def test_errors(self):
         for status, body, exc in [(401, {'error': 'unauthorized'}, AuthError), (426, {'error': 'contract', 'expected': 2}, ContractError),
