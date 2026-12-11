@@ -105,9 +105,10 @@ class WorkerClient:
         """그날 이후 끝났는데 클립도 작업도 없는 우리 조 리그 경기 (사이트 ADR-0057)"""
         return self._call('pending', since=since)
 
-    def marks(self):
-        """북마크가 덜 찬 끝난 작업 하나 {'task': {...} | None}. 옛 사이트는 400(WorkerError)"""
-        return self._call('marks')
+    def marks(self, skip=None):
+        """북마크가 덜 찬 끝난 작업 하나 {'task': {...} | None}. skip은 이번 실행에 받은 job_id(서버가 내주지 않는다, 최대 50개).
+        옛 사이트는 400(WorkerError)"""
+        return self._call('marks', **({'skip': list(skip)} if skip else {}))
 
     def marked(self, job_id, source_video_id, opponent):
         """marks 작업의 상대 타석 북마크 {align_cost_total, marks}를 보낸다"""

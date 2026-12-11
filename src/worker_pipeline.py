@@ -365,16 +365,19 @@ def fill_marks(client, analyze_video=analyze_video, channel_of=channel_of, max_t
                check=rz.online, sleep=time.sleep):
     """북마크가 덜 찬 끝난 작업을 받아 상대 타석만 맞춰 보낸다. 결과 목록: marks:ok · marks:rejected · marks:none · stop:<이유>
     멈추는 조건은 분석과 같다(막힘·덮개·끊김·배터리). 작업을 실패로 바꾸지 않는다: 서버가 내준 횟수로 끝낸다.
-    pause가 있으면 영상을 새로 받은 작업 뒤에 쉰다(영상 받기 간격)"""
-    results = []
+    pause가 있으면 영상을 새로 받은 작업 뒤에 쉰다(영상 받기 간격).
+    한 실행에서 받은 job_id는 skip으로 보내 서버가 또 내주지 않게 한다(none·rejected 작업이 기회를 다 쓰지 않게).
+    옛 서버가 skip을 몰라 같은 job_id를 또 주면 멈춘다"""
+    results, seen = [], []
     while len(results) < max_tasks and can_analyze():
-        try: task = rz.retrying(client.marks, check=check, sleep=sleep)['task']
+        try: task = rz.retrying(lambda: client.marks(skip=seen[-50:]) if seen else client.marks(), check=check, sleep=sleep)['task']
         except rz.Transient: results.append('stop:site' if check() else 'stop:offline'); break
         except rz.LidClosed: results.append('stop:lid'); break
         except (AuthError, ContractError): raise
         except WorkerError as e:   # 옛 사이트(400)는 이 일을 모른다. 할 일이 없는 것으로 본다
             print(f'[작업] 북마크 채우기 건너뜀: {e}', flush=True); break
-        if task is None: break
+        if task is None or task['job_id'] in seen: break
+        seen.append(task['job_id'])
         r, fresh = _fill_one(client, task, analyze_video, channel_of, check, sleep)
         results.append(r)
         if r.startswith('stop:'): break

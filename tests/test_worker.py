@@ -232,10 +232,17 @@ MARK_TASK = {'job_id': 'job-9', 'game_id': 'g9', 'source_video_id': 'AssocVid001
 
 class FakeMarkSite:
     """marks가 tasks를 차례로 주고 다 주면 None. marked는 answers를 차례로 돌려주거나 던진다(없으면 성공)"""
-    def __init__(self, tasks, answers=()):
-        self.tasks, self.answers, self.sent = list(tasks), list(answers), []
+    def __init__(self, tasks, answers=(), distinct=True):
+        self.tasks, self.answers, self.sent, self.skips = list(tasks), list(answers), [], []
+        if distinct:   # 서버는 skip을 지키니 같은 작업을 두 번 주지 않는다. 같은 모양을 되풀이한 테스트 작업에 번호를 붙인다
+            seen = {}
+            for i, t in enumerate(self.tasks):
+                n = seen[t['job_id']] = seen.get(t['job_id'], 0) + 1
+                if n > 1: self.tasks[i] = dict(t, job_id=f"{t['job_id']}-{n}")
 
-    def marks(self): return {'task': self.tasks.pop(0) if self.tasks else None}
+    def marks(self, skip=None):
+        self.skips.append(skip)
+        return {'task': self.tasks.pop(0) if self.tasks else None}
 
     def marked(self, job_id, source_video_id, opponent):
         self.sent.append(('marked', job_id, source_video_id, opponent))
@@ -292,6 +299,16 @@ class FillMarks(unittest.TestCase):
         with quiet(): self.assertEqual(wp.fill_marks(fake, analyze_video=fake_analyze_with_opp, channel_of=ok_channel),
                                        ['marks:rejected', 'marks:none'])
         self.assertEqual(len(fake.sent), 2)
+
+    def test_skip_sends_seen_job_ids(self):            # 이번 실행에 받은 job_id를 skip으로 보낸다
+        fake = FakeMarkSite([MARK_TASK, MARK_TASK, MARK_TASK])
+        with quiet(): wp.fill_marks(fake, analyze_video=av_none, channel_of=ok_channel)
+        self.assertEqual(fake.skips, [None, ['job-9'], ['job-9', 'job-9-2'], ['job-9', 'job-9-2', 'job-9-3']])
+
+    def test_repeated_job_id_stops_loop(self):         # 옛 서버가 skip을 몰라 같은 작업을 또 주면 멈춘다
+        fake = FakeMarkSite([MARK_TASK, MARK_TASK, MARK_TASK], distinct=False)
+        with quiet(): self.assertEqual(wp.fill_marks(fake, analyze_video=fake_analyze_with_opp, channel_of=ok_channel), ['marks:ok'])
+        self.assertEqual(len(fake.sent), 1)
 
     def test_analysis_error_moves_on(self):            # 작업을 실패로 바꾸지 않는다(서버가 횟수로 끝낸다)
         def boom(video_id, rec, opp_rec=None): raise wp.WorkerStop('x')
