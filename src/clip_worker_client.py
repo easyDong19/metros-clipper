@@ -69,8 +69,9 @@ class WorkerClient:
     def hello(self, worker_version, youtube_ready):
         return self._call('hello', worker_version=worker_version, youtube_ready=youtube_ready)
 
-    def claim(self, youtube_ready):
-        return self._call('claim', youtube_ready=youtube_ready)
+    def claim(self, youtube_ready, analyze=True):
+        """analyze=False면 사이트가 분석 작업을 주지 않는다(배터리로 돌 때, 사이트 ADR-0061). 옛 사이트는 이 항목을 버린다"""
+        return self._call('claim', youtube_ready=youtube_ready, analyze=analyze)
 
     def report(self, body):
         fields = {k: v for k, v in body.items() if k not in ('op', 'contract')}
@@ -99,6 +100,19 @@ class WorkerClient:
     def request(self, game_id):
         """owner가 동의한 경기의 작업 만들기. 사이트 버튼과 같은 검사를 거친다 (ADR-0055)"""
         return self._call('request', game_id=game_id)
+
+    def pending(self, since):
+        """그날 이후 끝났는데 클립도 작업도 없는 우리 조 리그 경기 (사이트 ADR-0057)"""
+        return self._call('pending', since=since)
+
+    def marks(self, skip=None):
+        """북마크가 덜 찬 끝난 작업 하나 {'task': {...} | None}. skip은 이번 실행에 받은 job_id(서버가 내주지 않는다, 최대 50개).
+        옛 사이트는 400(WorkerError)"""
+        return self._call('marks', **({'skip': list(skip)} if skip else {}))
+
+    def marked(self, job_id, source_video_id, opponent):
+        """marks 작업의 상대 타석 북마크 {align_cost_total, marks}를 보낸다"""
+        return self._call('marked', job_id=job_id, source_video_id=source_video_id, opponent=opponent)
 
     def fail(self, job_id, stage, message):
         return self._call('fail', job_id=job_id, stage=stage, message=message[:500])

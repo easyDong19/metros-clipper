@@ -48,15 +48,25 @@ def sh(cmd):
     print('$', ' '.join(cmd)); subprocess.run(cmd, check=True)
 
 
+# 천천히 받기: 요청 사이 3초, 속도 4MB/s 상한 (협회 채널 영상만 받는다, 우회 옵션은 쓰지 않는다)
+YTDL_POLITE = ['--sleep-requests', '3', '--limit-rate', '4M']
+YTDL_STOP = ('not a bot', '429', 'too many requests', 'video unavailable', 'video is unavailable', 'private video', 'has been removed')
+
+
 def ytdl(args, tries=3):
     """yt-dlp 실행. YouTube가 가끔 403을 줘서(풀지 못한 n 챌린지 URL 등) 몇 번 다시 시도한다.
+    봇 확인·요청 과다·영상 없음은 다시 두드리지 않고 바로 오류를 낸다(stderr를 붙여 부른 쪽이 분류).
     n 챌린지는 deno + yt-dlp-ejs 패키지가 있어야 풀린다(requirements.txt)"""
     import time
+    cmd = [sys.executable, '-m', 'yt_dlp'] + YTDL_POLITE + args
     for i in range(tries):
-        try: return sh([sys.executable, '-m', 'yt_dlp'] + args)
-        except subprocess.CalledProcessError:
-            if i == tries - 1: raise
-            print(f'yt-dlp 실패 -> {10 * (i + 1)}초 후 재시도'); time.sleep(10 * (i + 1))
+        print('$', ' '.join(cmd))
+        r = subprocess.run(cmd, stderr=subprocess.PIPE, text=True)
+        if r.stderr: sys.stderr.write(r.stderr)
+        if r.returncode == 0: return r
+        if i == tries - 1 or any(s in (r.stderr or '').lower() for s in YTDL_STOP):
+            raise subprocess.CalledProcessError(r.returncode, cmd, stderr=r.stderr)
+        print(f'yt-dlp 실패 -> {30 * (i + 1)}초 후 재시도'); time.sleep(30 * (i + 1))
 
 
 def ffmpeg_exe():
@@ -68,10 +78,11 @@ def ffmpeg_exe():
         return shutil.which('ffmpeg') or 'ffmpeg'
 
 
-def download(url, out, need_src=True):
+def download(url, out, need_src=True, need_ana=True):
+    """분석용 360p와 자르기용 720p 원본을 받는다. 쓰지 않을 쪽은 받지 않는다(need_ana·need_src)"""
     a = os.path.join(out, 'analysis_360p.mp4')
     v = os.path.join(out, 'source_720p.mp4')
-    if not os.path.exists(a):
+    if need_ana and not os.path.exists(a):
         ytdl(['--no-progress', '-f', '134/18', '-o', a, url])
     if need_src and not os.path.exists(v):
         ytdl(['--no-progress', '--ffmpeg-location', ffmpeg_exe(),
@@ -108,13 +119,14 @@ def cluster(vals, tol=4):
     return [(float(np.median(g)), len(g)) for g in groups]
 
 
-def calibrate_scoreboard(path, nsamp=400):
+def calibrate_scoreboard(path, nsamp=400, tick=None):
     cap = cv2.VideoCapture(path); n = int(cap.get(7)); W = int(cap.get(3)); H = int(cap.get(4))
     region = (0, 0, W, int(H * 0.2))
     pts = []
-    for q in np.linspace(0.02, 0.98, nsamp):
+    for k, q in enumerate(np.linspace(0.02, 0.98, nsamp)):
         cap.set(1, int(n * q)); ok, f = cap.read()
         if ok: pts += blobs(f, region)
+        if tick: tick(k / nsamp)
     G = [p for p in pts if p[2] == 'G']; Y = [p for p in pts if p[2] == 'Y']; R = [p for p in pts if p[2] == 'R']
     # B 램프 = 초록, S 램프 = 노랑. 같은 행의 y 중앙값
     by = float(np.median([p[1] for p in G])); sy = float(np.median([p[1] for p in Y]))
@@ -141,9 +153,10 @@ def lit(f, x, y):
     return int(p.max() - p.min() > 100)
 
 
-def extract_scoreboard(path, pos):
+def extract_scoreboard(path, pos, tick=None):
     """0.5초마다: 램프 상태 + 영상 건강 신호(fd: 화면 변화량, td: 경기시계 영역 변화량)"""
     cap = cv2.VideoCapture(path); fps = cap.get(5) or 30; step = max(1, int(round(fps * STEP)))
+    total = cap.get(7) or 0
     H = int(cap.get(4)); dx = pos['top'][0]
     rows, i, pg, pt = [], 0, None, None
     while cap.grab():
@@ -158,6 +171,7 @@ def extract_scoreboard(path, pos):
                              fd=round(float(np.abs(g - pg).mean()), 2) if pg is not None else -1,
                              td=round(float(np.abs(tm - pt).mean()), 2) if pt is not None and tm.shape == pt.shape else -1))
             pg, pt = g, tm
+            if tick and total: tick(min(1.0, i / total))
         i += 1
     return rows
 
@@ -171,7 +185,7 @@ def pitch_times(rows):
     return out
 
 
-def calibrate_batter(path, rows, model, nmax=160):
+def calibrate_batter(path, rows, model, nmax=160, tick=None):
     """포수/주심(가장 아래쪽의 넓은 박스) = 홈플레이트 기준. 그 좌우의 '서 있는 사람' 발끝 분포로 배터박스를 잡는다."""
     cap = cv2.VideoCapture(path); W = int(cap.get(3)); H = int(cap.get(4))
     ps = pitch_times(rows)
@@ -179,7 +193,8 @@ def calibrate_batter(path, rows, model, nmax=160):
     for t in [ps[k] for k in np.linspace(0, len(ps) - 1, min(nmax, len(ps))).astype(int)]:
         ts += [t - 1.5, t - 3.5]
     y0 = int(H * 0.3); ump, tall = [], []
-    for t in ts:
+    for k, t in enumerate(ts):
+        if tick: tick(k / len(ts))
         cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000); ok, f = cap.read()
         if not ok: continue
         r = model.predict(f[y0:], classes=[0], conf=0.25, verbose=False, imgsz=640)[0]
@@ -205,8 +220,9 @@ def calibrate_batter(path, rows, model, nmax=160):
                 n_rh=int(len(L)), n_lh=int(len(R)))
     return zone
 
-def detect_batter(path, zone, model):
+def detect_batter(path, zone, model, tick=None):
     cap = cv2.VideoCapture(path); fps = cap.get(5) or 30; step = max(1, int(round(fps * STEP)))
+    total = cap.get(7) or 0
     W = int(cap.get(3)); H = int(cap.get(4))
     x0 = max(0, int(zone['cx'][0] - 0.5 * zone['hmed'])); x1 = min(W, int(zone['cx'][1] + 0.5 * zone['hmed']))
     y0 = max(0, int(zone['foot'][0] - 1.6 * zone['hmed'])); y1 = H
@@ -228,19 +244,32 @@ def detect_batter(path, zone, model):
                         col = cv2.cvtColor(patch.reshape(1, -1, 3), cv2.COLOR_BGR2LAB).reshape(-1, 3).mean(0).tolist() if patch.size else None
                         best = (side, cf, col)
             out.append((int(best is not None), best[0] if best else '', [round(x, 1) for x in best[2]] if best and best[2] else None))
+            if tick and total: tick(min(1.0, i / total))
         i += 1
     return out
 
 
 
-def analyze(path):
+# 분석 단계가 전체에서 차지하는 구간(걸리는 시간 어림: 스코어보드 40초, 배터박스 40초, 타자 4~5분) — 상태 창의 진행 막대
+READ, FIND = '스코어보드 읽는 중', '타자 찾는 중'
+
+
+def sub_progress(on_progress, label, a, b):
+    """단계 안의 진행(0~1)을 전체의 a~b 구간으로 옮겨 알린다. 들을 곳이 없으면 None"""
+    if on_progress is None: return None
+    return lambda f: on_progress(label, a + (b - a) * min(1.0, max(0.0, f)))
+
+
+def analyze(path, on_progress=None):
+    """on_progress(단계 이름, 0~1)는 진행을 알릴 때만 쓴다. 신호는 달라지지 않는다"""
     from ultralytics import YOLO
     model = YOLO('yolov8n.pt')
-    pos = calibrate_scoreboard(path); print('스코어보드 좌표', pos, flush=True)
-    rows = extract_scoreboard(path, pos); print('투구 감지', len(pitch_times(rows)), flush=True)
-    zone = calibrate_batter(path, rows, model)
+    part = lambda label, a, b: sub_progress(on_progress, label, a, b)
+    pos = calibrate_scoreboard(path, tick=part(READ, 0, 0.05)); print('스코어보드 좌표', pos, flush=True)
+    rows = extract_scoreboard(path, pos, tick=part(READ, 0.05, 0.11)); print('투구 감지', len(pitch_times(rows)), flush=True)
+    zone = calibrate_batter(path, rows, model, tick=part(FIND, 0.11, 0.22))
     print('배터박스', {k: round(v, 1) if isinstance(v, float) else v for k, v in zone.items()}, flush=True)
-    bat = detect_batter(path, zone, model)
+    bat = detect_batter(path, zone, model, tick=part(FIND, 0.22, 1.0))
     for r, (b, s, c) in zip(rows, bat): r['batter'] = b; r['side'] = s; r['col'] = c
     return dict(pos=pos, zone=zone, rows=rows)
 
@@ -340,7 +369,24 @@ def _smooth_half(hs, minh):
     return hs
 
 
-def segment(rows, team_row, cuts=(), starts_mid=False, ends_mid=False):
+def _fill_unlit_start(hs):
+    """영상 처음에 공격 표시등이 둘 다 꺼진 구간은 처음 켜진 쪽의 반대 공격으로 본다.
+    2/21 MBC청룡전: 기록원이 1회초에 초 버튼을 안 눌러 우리 1회 타석을 놓치고 이닝이 하나씩 밀렸다(비용 0.79).
+    처음 켜진 쪽은 90초 넘게 이어진 첫 표시등이다(2/21은 꺼진 1회초 중간에 초 표시등이 10초 깜빡였다).
+    진짜 반 이닝은 90초 안에 끝나지 않는다. 경기 전 장면이면 투구·타자가 없어 타석이 생기지 않는다"""
+    if not hs or hs[0] != (0, 0): return hs
+    k, n, need = 0, len(hs), int(90 / STEP_SEC)
+    while k < n:
+        e = k
+        while e < n and hs[e] == hs[k]: e += 1
+        if hs[k] != (0, 0) and e - k >= need:
+            other = (0, 1) if hs[k][0] else (1, 0)
+            return [other] * k + list(hs[k:])
+        k = e
+    return hs
+
+
+def segment(rows, team_row, cuts=(), starts_mid=False, ends_mid=False, drop_foreign=True):
     n = len(rows); dt = STEP_SEC
     t = [r['t'] for r in rows]
     # 공격 표시등: 10초 미만으로 바뀌었다 돌아오는 건 기록원 실수로 보고 무시
@@ -359,6 +405,7 @@ def segment(rows, team_row, cuts=(), starts_mid=False, ends_mid=False):
                 and min(rows[k0 - 1]['O'], rows[max(k0 - 2, 0)]['O']) >= 1:
             for q in range(k0, k1): hs[q] = A
     hs = _smooth_half(hs, int(10 / dt))
+    hs = _fill_unlit_start(hs)
     st = [(hs[i][0], hs[i][1], r['B'], r['S'], r['O']) for i, r in enumerate(rows)]
     half = ['top' if s[0] else 'bot' if s[1] else None for s in st]
     bounds, pitch = [(0, '시작')], []
@@ -466,8 +513,9 @@ def segment(rows, team_row, cuts=(), starts_mid=False, ends_mid=False):
         k = next((q for q in range(n) if t[q] >= p0['start']), n - 1)
         while k > 0 and hs[k - 1] == hs[k]: k -= 1
         return k >= 2 and min(rows[k - 1]['O'], rows[k - 2]['O']) == 2
+    # drop_foreign=False: 상대 쪽 타석(우리 유니폼 기준으로 맞춘 규칙이라 상대 줄에선 진짜 반 이닝을 버림)
     drop = set()
-    for inn in {p['inning'] for p in mine}:
+    for inn in ({p['inning'] for p in mine} if drop_foreign else ()):
         g = [p for p in mine if p['inning'] == inn]
         if len(g) >= 2 and sum(1 for p in g if p.get('foreign')) / len(g) >= 0.6 and not normal_switch(g[0]): drop.add(inn)
     if drop: print('상대 유니폼으로 보여 제외한 반 이닝 시각:', [hms(p['start']) for p in mine if p['inning'] in drop])

@@ -17,17 +17,28 @@ def video_issue(p, freezes):
     return 'freeze' if fz >= FREEZE_MIN_SEC else None
 
 
-def report_from_pas(job_id, video_id, rec, res, cost, freezes, team_row):
+def _checked(rec, res, freezes):
+    """기록 타석마다 (기록, 정렬 줄, 공통 칸)을 기록 순서대로. 길이·순서가 어긋나면 ValueError"""
     if len(res) != len(rec):
         raise ValueError(f'정렬 결과 {len(res)}줄이 기록 {len(rec)}타석과 다름')
-    clips = []
+    out = []
     for r, p in zip(rec, res):
         if (p.get('batter'), p.get('rec_inning'), p.get('rec_result')) != (r['name'], r['inning'], r['result']):
             raise ValueError(f"정렬 결과 순서가 기록과 다름: pa_no {r['pa_no']}")
         issue = video_issue(p, freezes)
-        clips.append(dict(pa_no=r['pa_no'], player_id=r['player_id'], inning=r['inning'], inning_seq=r['inning_seq'],
-                          start_s=None if issue == 'missing' else round(float(p['start']), 1),
-                          end_s=None if issue == 'missing' else round(float(p['end']), 1),
-                          align=str(p.get('align') or '')[:30], video_issue=issue))
+        out.append((r, p, dict(pa_no=r['pa_no'], player_id=r['player_id'], inning=r['inning'], inning_seq=r['inning_seq'],
+                               start_s=None if issue == 'missing' else round(float(p['start']), 1),
+                               end_s=None if issue == 'missing' else round(float(p['end']), 1),
+                               video_issue=issue)))
+    return out
+
+
+def report_from_pas(job_id, video_id, rec, res, cost, freezes, team_row):
+    clips = [dict(c, align=str(p.get('align') or '')[:30]) for _, p, c in _checked(rec, res, freezes)]
     return dict(contract=CONTRACT_VERSION, op='report', job_id=job_id, source_video_id=video_id,
                 align_cost_total=round(float(cost), 3), team_row=team_row, clips=clips)
+
+
+def marks_from_pas(rec, res, freezes):
+    """상대 타석 시각(report의 opponent.marks). report_from_pas와 같은 검사·video_issue, align 칸은 없다"""
+    return [c for _, _, c in _checked(rec, res, freezes)]
