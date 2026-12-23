@@ -2,7 +2,7 @@
 
 python tools/worker.py                       # 남은 작업: 분석 → 업로드·재생목록 → 내리기 → 재생목록 맞추기
 python tools/worker.py --game 2026-07-04     # 그 경기 작업을 만들고(동의를 묻는다) 이어서 처리 (사이트 ADR-0055)
-python tools/worker.py --login               # 유튜브 팀 채널 로그인(처음, 그리고 7일마다 만료되면)
+python tools/worker.py --login               # 유튜브 팀 채널 로그인(처음, 그리고 로그인이 끊겼을 때)
 python tools/worker.py --watch               # launchd가 0·6·12·18시에 실행: 클립 없는 끝난 경기를 맥 창으로 묻고 처리 (사이트 ADR-0057)
 python tools/worker.py --status              # 상태 창: 지금 단계·진행·연결 상태·예상 끝
 
@@ -172,7 +172,7 @@ def main():
         from youtube_client import login
         if not os.path.exists(client_secret): sys.exit('secrets/client_secret.json이 없어요.')
         login(client_secret, a.env)
-        return print('[작업기] 유튜브 로그인을 저장했어요. 7일 뒤 만료되면 다시 로그인해 주세요.')
+        return print('[작업기] 유튜브 로그인을 저장했어요.')
 
     if not env.get('CLIP_WORKER_URL') or not env.get('CLIP_WORKER_TOKEN'):
         sys.exit('.env에 CLIP_WORKER_URL과 CLIP_WORKER_TOKEN을 넣어 주세요. (.env.example 참고)')
