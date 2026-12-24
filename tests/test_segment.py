@@ -108,5 +108,51 @@ class ForeignHalfRealSignals(unittest.TestCase):
         self.assertEqual(sorted(diff), [0, 1])
 
 
+class WrongSwitch(unittest.TestCase):
+    """2026-06-06 한강자이언츠전 1회말: 기록원이 두 번째 아웃에서 공격 표시를 넘기고(아웃 램프가 0으로 지워짐)
+    10초 뒤 아웃 2개를 다시 켰지만 표시는 되돌리지 않았다. 남은 타석이 상대 2회로 넘어가 1회 타석이 모두 밀렸다"""
+    def rows(self, relit=2):
+        """top 1회 → bot 1회(1아웃 뒤 두 번째 아웃에 top으로 잘못 넘김, relit개를 9초 뒤 다시 켬, 타석 둘 더) → top 2회 → bot 2회"""
+        rows = half_rows(0, 'top') + half_rows(120, 'bot', pas=2)
+        rows = rows[:next(i for i, r in enumerate(rows) if r['t'] > 160 and r['O'] == 2)]   # 두 번째 아웃 직전까지
+        for q in range(int(15 / DT)):   # 표시를 넘기며 아웃이 지워지고, 9초 뒤 아웃만 다시 켠다
+            rows.append(dict(t=round(len(rows) * DT, 2), top=1, bot=0, B=0, S=0, O=0 if q * DT < 9 else relit,
+                             fd=-1, td=-1, batter=0, side='', col=None))
+        for reset in (False, True):     # 볼넷 하나(카운트만 지워짐), 세 번째 아웃 하나(아웃 램프가 0으로)
+            for q in range(int(40 / DT)):
+                s = q * DT
+                rows.append(dict(t=round(len(rows) * DT, 2), top=1, bot=0, B=int(10 <= s < 35), S=int(20 <= s < 35),
+                                 O=0 if reset and s >= 35 else relit, fd=-1, td=-1, batter=1, side='R', col=None))
+        for lit in ('top', 'bot'): rows += half_rows(len(rows) * DT, lit)
+        return rows
+
+    def test_switch_with_outs_relit_stays_with_the_same_side(self):
+        rows = self.rows()
+        self.assertEqual(innings(m.segment(rows, 'bot'), 'bot'), [1, 1, 1, 1, 2, 2, 2])
+        self.assertEqual(innings(m.segment(rows, 'top'), 'top'), [1, 1, 1, 2, 2, 2])
+
+    def test_out_at_the_wrong_switch_still_ends_the_at_bat_with_an_out(self):
+        first = [p['result'] for p in m.segment(self.rows(), 'bot') if p['inning'] == 1]
+        self.assertEqual(first, ['아웃', '아웃', '카운트리셋', '이닝교대'])
+
+    def test_one_quick_out_after_a_switch_is_a_real_half(self):
+        """아웃 하나는 상대 첫 타자가 바로 아웃된 것일 수 있어 건드리지 않는다"""
+        pas = m.segment(self.rows(relit=1), 'bot')
+        self.assertEqual(innings(pas, 'bot')[:3], [1, 1, 2])
+
+
+class WrongSwitchRealSignals(unittest.TestCase):
+    """2026-06-06 신호(PuWKBvUbH34): 1회말은 3371초가 아니라 3718초에 끝난다. 등번호 50·좌타 두 명으로 확인했다"""
+    def test_first_half_runs_to_the_real_third_out(self):
+        rows = common.load_rows('PuWKBvUbH34')
+        with contextlib.redirect_stdout(io.StringIO()):
+            ours, theirs = m.segment(rows, 'bot'), m.segment(rows, 'top')
+        first = [p for p in ours if p['inning'] == 1 and p['pitches']]
+        self.assertEqual(len(first), 11)                      # 기록 1회 11타석
+        self.assertAlmostEqual(first[-1]['end'], 3723, delta=15)
+        second = [p for p in theirs if p['inning'] == 2]
+        self.assertGreater(second[0]['start'], 3718)
+
+
 if __name__ == '__main__':
     unittest.main()

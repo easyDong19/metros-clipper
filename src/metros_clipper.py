@@ -386,6 +386,29 @@ def _fill_unlit_start(hs):
     return hs
 
 
+def _fix_wrong_switch(hs, rows):
+    """공격 표시를 도중에 넘기고 되돌리지 않은 반 이닝을 원래 공격에 붙인다. (공격 표시 열, 아웃 열)을 돌려준다.
+    6/06 한강자이언츠전 1회말: 두 번째 아웃에서 표시를 상대로 넘겨 아웃 램프가 0으로 지워졌고, 10초 뒤 아웃 2개만 다시 켰다.
+    남은 세 타석이 상대 2회로 넘어가 우리 1회 타석 11개가 모두 밀렸다(비용 0.34라 확인 필요에도 안 걸림).
+    조건: 직전이 2아웃이 아닌데 넘어갔고, 20초 안에 투구 없이 아웃이 2개가 됨(진짜 반 이닝에서는 있을 수 없다).
+    아웃 1개만 켜진 것은 첫 타자가 바로 아웃된 것일 수 있어 건드리지 않는다.
+    끝은 그 2아웃이 0으로 지워지는 곳(진짜 세 번째 아웃). 거기서 90초 넘게 이어지지 않으면 판단하지 않는다"""
+    hs = list(hs); outs = [r['O'] for r in rows]; n = len(hs)
+    for k in range(2, n):
+        if hs[k] == hs[k - 1] or (0, 0) in (hs[k], hs[k - 1]) or min(outs[k - 1], outs[k - 2]) == 2: continue
+        end = next((q for q in range(k, n) if hs[q] != hs[k]), n)
+        relit = None
+        for q in range(k, min(end, k + int(20 / STEP_SEC))):
+            if rows[q]['B'] or rows[q]['S']: break
+            if outs[q] == 2: relit = q; break
+        if relit is None: continue
+        third = next((q for q in range(relit + 1, end - 1) if outs[q] == outs[q + 1] == 0), None)
+        if third is None or (end - third) * STEP_SEC < 90: continue
+        for q in range(k, third): hs[q] = hs[k - 1]
+        for q in range(k, relit): outs[q] = 2      # 지워졌던 아웃을 채워, 넘긴 순간이 두 번째 아웃으로 읽히게 한다
+    return hs, outs
+
+
 def segment(rows, team_row, cuts=(), starts_mid=False, ends_mid=False, drop_foreign=True):
     n = len(rows); dt = STEP_SEC
     t = [r['t'] for r in rows]
@@ -405,8 +428,9 @@ def segment(rows, team_row, cuts=(), starts_mid=False, ends_mid=False, drop_fore
                 and min(rows[k0 - 1]['O'], rows[max(k0 - 2, 0)]['O']) >= 1:
             for q in range(k0, k1): hs[q] = A
     hs = _smooth_half(hs, int(10 / dt))
+    hs, outs = _fix_wrong_switch(hs, rows)
     hs = _fill_unlit_start(hs)
-    st = [(hs[i][0], hs[i][1], r['B'], r['S'], r['O']) for i, r in enumerate(rows)]
+    st = [(hs[i][0], hs[i][1], r['B'], r['S'], outs[i]) for i, r in enumerate(rows)]
     half = ['top' if s[0] else 'bot' if s[1] else None for s in st]
     bounds, pitch = [(0, '시작')], []
     for i in range(2, n):
